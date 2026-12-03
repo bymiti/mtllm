@@ -61,14 +61,26 @@ provider and must set both. Provider names must not contain `/`.
 | `openai` | openai | `https://api.openai.com/v1` |
 | `anthropic` | anthropic | `https://api.anthropic.com/v1` |
 | `openrouter` | openai | `https://openrouter.ai/api/v1` |
-| `groq` | openai | `https://api.groq.com/openai/v1` |
-| `deepseek` | openai | `https://api.deepseek.com` |
 | `gemini` | openai | `https://generativelanguage.googleapis.com/v1beta/openai` |
+| `opencode-zen` | openai | `https://opencode.ai/inference/openai/v1` |
+| `opencode-go` | openai | `https://opencode.ai/inference/go/openai/v1` |
+| `zai` | openai | `https://api.z.ai/api/paas/v4` |
+| `zai-coding` | openai | `https://api.z.ai/api/coding/paas/v4` |
+
+- `opencode-zen` is OpenCode Zen (pay as you go); `opencode-go` is the OpenCode
+  Go subscription. OpenCode Go requires an `x-opencode-session` header on every
+  request. For any provider whose `base_url` starts with
+  `https://opencode.ai/inference/go`, mtllm forwards the client's
+  `x-opencode-session` header, or sends a new random ID when the client sent
+  none. Without the client header every request counts as a new session, so
+  clients that keep a conversation should send a stable ID.
+- `zai` is the Z.ai general API and `zai-coding` the GLM Coding Plan. They
+  take different API keys, so give each provider the key issued for it.
 
 ```yaml
 providers:
-  groq:
-    api_key: ${GROQ_API_KEY}
+  zai-coding:
+    api_key: ${ZAI_CODING_API_KEY}
   local:
     type: openai
     base_url: http://ollama:11434/v1
@@ -102,8 +114,8 @@ responses are copied as is and carry the upstream id (see
 
 | Route | Description |
 | --- | --- |
-| `POST /v1/chat/completions` | OpenAI Chat Completions, to any provider. |
-| `POST /v1/messages` | Anthropic Messages, to any provider. |
+| `POST /v1/chat/completions` | OpenAI Chat Completions, to any provider. Tool calls are rejected. |
+| `POST /v1/messages` | Anthropic Messages, to any provider. Tool calls are rejected. |
 | `POST /v1/embeddings` | OpenAI Embeddings, to `openai`-type providers only. |
 | `GET /v1/models` | The aliases as an OpenAI-style `list`, sorted. |
 | `GET /health` | `{"status":"ok"}`, no auth. |

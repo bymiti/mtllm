@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"regexp"
 	"strings"
@@ -99,42 +100,16 @@ func TestTranslateAnthropicToOpenAIRequest(t *testing.T) {
 				{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}`,
 		},
 		{
-			name: "assistant text and tool_use, tool_use only gives null content",
+			name: "assistant text blocks joined",
 			in: `{"model":"m","max_tokens":10,"messages":[
 				{"role":"user","content":"q"},
 				{"role":"assistant","content":[
 					{"type":"text","text":"let me"},
-					{"type":"text","text":"check"},
-					{"type":"tool_use","id":"t1","name":"get","input":{ "a" : 1 }}]},
-				{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},
-				{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"noargs"}]},
-				{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"done"}]},
-				{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"nullargs","input":null}]}]}`,
+					{"type":"text","text":"check"}]},
+				{"role":"user","content":[{"type":"text","text":"next"}]}]}`,
 			want: `{"model":"up","max_tokens":10,"messages":[
 				{"role":"user","content":"q"},
-				{"role":"assistant","content":"let me\n\ncheck","tool_calls":[
-					{"id":"t1","type":"function","function":{"name":"get","arguments":"{\"a\":1}"}}]},
-				{"role":"tool","tool_call_id":"t1","content":"ok"},
-				{"role":"assistant","content":null,"tool_calls":[
-					{"id":"t2","type":"function","function":{"name":"noargs","arguments":"{}"}}]},
-				{"role":"tool","tool_call_id":"t2","content":"done"},
-				{"role":"assistant","content":null,"tool_calls":[
-					{"id":"t3","type":"function","function":{"name":"nullargs","arguments":"{}"}}]}]}`,
-		},
-		{
-			name: "tool results come first in order, then the user text",
-			in: `{"model":"m","max_tokens":10,"messages":[{"role":"user","content":[
-				{"type":"tool_result","tool_use_id":"t1","content":"r1"},
-				{"type":"text","text":"next"},
-				{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":[
-					{"type":"text","text":"a"},
-					{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},
-					{"type":"text","text":"b"}]},
-				{"type":"tool_result","tool_use_id":"t3"}]}]}`,
-			want: `{"model":"up","max_tokens":10,"messages":[
-				{"role":"tool","tool_call_id":"t1","content":"r1"},
-				{"role":"tool","tool_call_id":"t2","content":"[ERROR] a\nb"},
-				{"role":"tool","tool_call_id":"t3","content":""},
+				{"role":"assistant","content":"let me\n\ncheck"},
 				{"role":"user","content":"next"}]}`,
 		},
 		{
@@ -150,10 +125,8 @@ func TestTranslateAnthropicToOpenAIRequest(t *testing.T) {
 				{"role":"assistant","content":"answer"}]}`,
 		},
 		{
-			name: "thinking-only assistant skipped, tool_choice omitted when every tool is a server tool",
+			name: "thinking-only assistant skipped",
 			in: `{"model":"m","max_tokens":10,
-				"tools":[{"type":"web_search_20250305","name":"web_search"}],
-				"tool_choice":{"type":"any"},
 				"messages":[
 					{"role":"user","content":"q"},
 					{"role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig"}]},
@@ -161,16 +134,6 @@ func TestTranslateAnthropicToOpenAIRequest(t *testing.T) {
 			want: `{"model":"up","max_tokens":10,"messages":[
 				{"role":"user","content":"q"},
 				{"role":"user","content":"again"}]}`,
-		},
-		{
-			name: "client tools kept, server tool dropped",
-			in: `{"model":"m","max_tokens":10,"messages":[{"role":"user","content":"q"}],"tools":[
-				{"name":"get","description":"Get a thing","input_schema":{"type":"object","properties":{"id":{"type":"string"}}},"cache_control":{"type":"ephemeral"}},
-				{"type":"custom","name":"put","input_schema":{"type":"object"}},
-				{"type":"bash_20250124","name":"bash"}]}`,
-			want: `{"model":"up","max_tokens":10,"messages":[{"role":"user","content":"q"}],"tools":[
-				{"type":"function","function":{"name":"get","description":"Get a thing","parameters":{"type":"object","properties":{"id":{"type":"string"}}}}},
-				{"type":"function","function":{"name":"put","parameters":{"type":"object"}}}]}`,
 		},
 		{
 			name: "stop_sequences become stop",
@@ -185,33 +148,11 @@ func TestTranslateAnthropicToOpenAIRequest(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, _, err := anthropicToOpenAIRequest([]byte(c.in), "up", false)
+			got, err := anthropicToOpenAIRequest([]byte(c.in), "up", false)
 			if err != nil {
 				t.Fatal(err)
 			}
 			trAssertJSON(t, got, c.want)
-		})
-	}
-}
-
-func TestTranslateAnthropicToolChoice(t *testing.T) {
-	cases := []struct{ choice, want string }{
-		{`{"type":"auto"}`, `"auto"`},
-		{`{"type":"any","disable_parallel_tool_use":true}`, `"required"`},
-		{`{"type":"none"}`, `"none"`},
-		{`{"type":"tool","name":"get"}`, `{"type":"function","function":{"name":"get"}}`},
-	}
-	for _, c := range cases {
-		t.Run(c.choice, func(t *testing.T) {
-			in := `{"model":"m","max_tokens":10,"messages":[{"role":"user","content":"q"}],
-				"tools":[{"name":"get","input_schema":{"type":"object"}}],"tool_choice":` + c.choice + `}`
-			got, _, err := anthropicToOpenAIRequest([]byte(in), "up", false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			trAssertJSON(t, got, `{"model":"up","max_tokens":10,"messages":[{"role":"user","content":"q"}],
-				"tools":[{"type":"function","function":{"name":"get","parameters":{"type":"object"}}}],
-				"tool_choice":`+c.want+`}`)
 		})
 	}
 }
@@ -243,48 +184,15 @@ func TestTranslateOpenAIToAnthropicRequest(t *testing.T) {
 				{"type":"image","source":{"type":"url","url":"https://example.com/x.png"}}]}]}`,
 		},
 		{
-			name: "assistant tool_calls, invalid or non-object arguments become {}",
+			name: "consecutive messages of one role merge, empty tool_calls is not a tool call",
 			in: `{"model":"gpt","messages":[
 				{"role":"user","content":"q"},
-				{"role":"assistant","content":"calling","tool_calls":[
-					{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"x\": 1}"}},
-					{"id":"c2","type":"function","function":{"name":"g","arguments":"not json"}},
-					{"id":"c3","type":"function","function":{"name":"h","arguments":""}},
-					{"id":"c4","type":"function","function":{"name":"i","arguments":"[1]"}},
-					{"id":"c5","type":"function","function":{"name":"j","arguments":"null"}}]}]}`,
+				{"role":"user","content":"more"},
+				{"role":"assistant","content":"a","tool_calls":[]},
+				{"role":"assistant","content":"b","tool_calls":null,"function_call":null}]}`,
 			want: `{"model":"up","max_tokens":8192,"messages":[
-				{"role":"user","content":[{"type":"text","text":"q"}]},
-				{"role":"assistant","content":[
-					{"type":"text","text":"calling"},
-					{"type":"tool_use","id":"c1","name":"f","input":{"x":1}},
-					{"type":"tool_use","id":"c2","name":"g","input":{}},
-					{"type":"tool_use","id":"c3","name":"h","input":{}},
-					{"type":"tool_use","id":"c4","name":"i","input":{}},
-					{"type":"tool_use","id":"c5","name":"j","input":{}}]}]}`,
-		},
-		{
-			name: "consecutive tool messages and a following user text merge into one user message",
-			in: `{"model":"gpt","messages":[
-				{"role":"user","content":"q"},
-				{"role":"assistant","content":null,"tool_calls":[
-					{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}},
-					{"id":"c2","type":"function","function":{"name":"g","arguments":"{}"}},
-					{"id":"c3","type":"function","function":{"name":"h","arguments":"{}"}}]},
-				{"role":"tool","tool_call_id":"c1","content":"r1"},
-				{"role":"tool","tool_call_id":"c2","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},
-				{"role":"tool","tool_call_id":"c3","content":""},
-				{"role":"user","content":"thanks"}]}`,
-			want: `{"model":"up","max_tokens":8192,"messages":[
-				{"role":"user","content":[{"type":"text","text":"q"}]},
-				{"role":"assistant","content":[
-					{"type":"tool_use","id":"c1","name":"f","input":{}},
-					{"type":"tool_use","id":"c2","name":"g","input":{}},
-					{"type":"tool_use","id":"c3","name":"h","input":{}}]},
-				{"role":"user","content":[
-					{"type":"tool_result","tool_use_id":"c1","content":"r1"},
-					{"type":"tool_result","tool_use_id":"c2","content":"a\nb"},
-					{"type":"tool_result","tool_use_id":"c3"},
-					{"type":"text","text":"thanks"}]}]}`,
+				{"role":"user","content":[{"type":"text","text":"q"},{"type":"text","text":"more"}]},
+				{"role":"assistant","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}`,
 		},
 		{
 			name: "max_completion_tokens wins over max_tokens",
@@ -327,18 +235,8 @@ func TestTranslateOpenAIToAnthropicRequest(t *testing.T) {
 			want: `{"model":"up","max_tokens":8192,"stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"q"}]}]}`,
 		},
 		{
-			name: "tools with and without parameters",
-			in: `{"model":"gpt","parallel_tool_calls":false,"messages":[{"role":"user","content":"q"}],"tools":[
-				{"type":"function","function":{"name":"get","description":"Get","parameters":{"type":"object","properties":{"id":{"type":"string"}}}}},
-				{"type":"function","function":{"name":"ping"}},
-				{"type":"custom","custom":{"name":"raw"}}]}`,
-			want: `{"model":"up","max_tokens":8192,"messages":[{"role":"user","content":[{"type":"text","text":"q"}]}],"tools":[
-				{"name":"get","description":"Get","input_schema":{"type":"object","properties":{"id":{"type":"string"}}}},
-				{"name":"ping","input_schema":{"type":"object","properties":{}}}]}`,
-		},
-		{
-			name: "audio-only user message skipped, tool_choice omitted without tools",
-			in: `{"model":"gpt","tool_choice":"required","messages":[
+			name: "audio-only user message skipped",
+			in: `{"model":"gpt","messages":[
 				{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}]},
 				{"role":"user","content":"hi"}]}`,
 			want: `{"model":"up","max_tokens":8192,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`,
@@ -355,57 +253,38 @@ func TestTranslateOpenAIToAnthropicRequest(t *testing.T) {
 	}
 }
 
-func TestTranslateOpenAIToolChoice(t *testing.T) {
-	cases := []struct{ choice, want string }{
-		{`"auto"`, `,"tool_choice":{"type":"auto"}`},
-		{`"required"`, `,"tool_choice":{"type":"any"}`},
-		{`"none"`, `,"tool_choice":{"type":"none"}`},
-		{`{"type":"function","function":{"name":"get"}}`, `,"tool_choice":{"type":"tool","name":"get"}`},
-		{`{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[]}}`, ``},
+// TestTranslateToolHistoryRejected checks that tool content in the history
+// fails with errToolCalls instead of being dropped.
+func TestTranslateToolHistoryRejected(t *testing.T) {
+	anthropic := map[string]string{
+		"assistant tool_use": `[{"role":"user","content":"q"},
+			{"role":"assistant","content":[{"type":"text","text":"calling"},{"type":"tool_use","id":"t1","name":"f","input":{}}]}]`,
+		"user tool_result": `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"},{"type":"text","text":"next"}]}]`,
 	}
-	for _, c := range cases {
-		t.Run(c.choice, func(t *testing.T) {
-			in := `{"model":"gpt","messages":[{"role":"user","content":"q"}],
-				"tools":[{"type":"function","function":{"name":"get","parameters":{"type":"object"}}}],"tool_choice":` + c.choice + `}`
-			got, err := openAIToAnthropicRequest([]byte(in), "up")
-			if err != nil {
-				t.Fatal(err)
+	for name, msgs := range anthropic {
+		t.Run("anthropic/"+name, func(t *testing.T) {
+			out, err := anthropicToOpenAIRequest([]byte(`{"model":"m","max_tokens":10,"messages":`+msgs+`}`), "up", false)
+			if !errors.Is(err, errToolCalls) {
+				t.Errorf("err = %v, want errToolCalls; out %s", err, out)
 			}
-			trAssertJSON(t, got, `{"model":"up","max_tokens":8192,"messages":[{"role":"user","content":[{"type":"text","text":"q"}]}],
-				"tools":[{"name":"get","input_schema":{"type":"object"}}]`+c.want+`}`)
 		})
 	}
-}
-
-func TestTranslateGeneratedToolID(t *testing.T) {
-	t.Run("request", func(t *testing.T) {
-		in := `{"model":"gpt","messages":[{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"f","arguments":"{}"}}]}]}`
-		got, err := openAIToAnthropicRequest([]byte(in), "up")
-		if err != nil {
-			t.Fatal(err)
-		}
-		var out struct {
-			Messages []struct {
-				Content []anthropicBlock `json:"content"`
-			} `json:"messages"`
-		}
-		if err := json.Unmarshal(got, &out); err != nil || len(out.Messages) != 1 || len(out.Messages[0].Content) != 1 {
-			t.Fatalf("unexpected output %s (%v)", got, err)
-		}
-		trAssertID(t, out.Messages[0].Content[0].ID, "toolu_")
-	})
-	t.Run("response", func(t *testing.T) {
-		in := `{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`
-		got, err := openAIToAnthropicResponse([]byte(in), "client", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var out anthropicResponse
-		if err := json.Unmarshal(got, &out); err != nil || len(out.Content) != 1 {
-			t.Fatalf("unexpected output %s (%v)", got, err)
-		}
-		trAssertID(t, out.Content[0].ID, "toolu_")
-	})
+	openAI := map[string]string{
+		"assistant tool_calls": `[{"role":"user","content":"q"},
+			{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}]`,
+		"assistant function_call": `[{"role":"user","content":"q"},
+			{"role":"assistant","content":null,"function_call":{"name":"f","arguments":"{}"}}]`,
+		"tool message":     `[{"role":"user","content":"q"},{"role":"tool","tool_call_id":"c1","content":"ok"}]`,
+		"function message": `[{"role":"user","content":"q"},{"role":"function","name":"f","content":"ok"}]`,
+	}
+	for name, msgs := range openAI {
+		t.Run("openai/"+name, func(t *testing.T) {
+			out, err := openAIToAnthropicRequest([]byte(`{"model":"gpt","messages":`+msgs+`}`), "up")
+			if !errors.Is(err, errToolCalls) {
+				t.Errorf("err = %v, want errToolCalls; out %s", err, out)
+			}
+		})
+	}
 }
 
 func TestTranslateOpenAIToAnthropicResponse(t *testing.T) {
@@ -419,23 +298,10 @@ func TestTranslateOpenAIToAnthropicResponse(t *testing.T) {
 				"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":4}}`,
 		},
 		{
-			name: "text and tool calls, empty arguments become {}, missing usage is zero",
-			in: `{"choices":[{"index":0,"message":{"role":"assistant","content":"ok","tool_calls":[
-					{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"a\":1}"}},
-					{"id":"c2","type":"function","function":{"name":"g","arguments":""}}]},"finish_reason":"tool_calls"}]}`,
-			want: `{"type":"message","role":"assistant","model":"client","content":[
-					{"type":"text","text":"ok"},
-					{"type":"tool_use","id":"c1","name":"f","input":{"a":1}},
-					{"type":"tool_use","id":"c2","name":"g","input":{}}],
-				"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}`,
-		},
-		{
-			name: "stop with tool calls maps to tool_use",
-			in: `{"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[
-					{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"stop"}]}`,
-			want: `{"type":"message","role":"assistant","model":"client","content":[
-					{"type":"tool_use","id":"c1","name":"f","input":{}}],
-				"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}`,
+			name: "unknown finish_reason maps to end_turn, missing usage is zero",
+			in:   `{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"tool_calls"}]}`,
+			want: `{"type":"message","role":"assistant","model":"client","content":[{"type":"text","text":"ok"}],
+				"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}`,
 		},
 		{
 			name: "empty content gives []",
@@ -452,7 +318,7 @@ func TestTranslateOpenAIToAnthropicResponse(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := openAIToAnthropicResponse([]byte(c.in), "client", nil)
+			got, err := openAIToAnthropicResponse([]byte(c.in), "client")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -476,18 +342,14 @@ func TestTranslateAnthropicToOpenAIResponse(t *testing.T) {
 				"usage":{"prompt_tokens":15,"completion_tokens":5,"total_tokens":20}}`,
 		},
 		{
-			name: "tool use, thinking dropped, missing input becomes {}",
+			name: "thinking and other blocks dropped, unknown stop_reason maps to stop",
 			in: `{"id":"msg_up","type":"message","role":"assistant","model":"claude-up","content":[
 					{"type":"thinking","thinking":"hmm","signature":"sig"},
 					{"type":"text","text":"calling"},
-					{"type":"tool_use","id":"t1","name":"f","input":{"a": 1}},
-					{"type":"tool_use","id":"t2","name":"g"}],
+					{"type":"tool_use","id":"t1","name":"f","input":{"a": 1}}],
 				"stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":2}}`,
 			want: `{"id":"msg_up","object":"chat.completion","model":"client","choices":[{"index":0,
-				"message":{"role":"assistant","content":"calling","tool_calls":[
-					{"id":"t1","type":"function","function":{"name":"f","arguments":"{\"a\":1}"}},
-					{"id":"t2","type":"function","function":{"name":"g","arguments":"{}"}}]},
-				"finish_reason":"tool_calls"}],
+				"message":{"role":"assistant","content":"calling"},"finish_reason":"stop"}],
 				"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`,
 		},
 		{
@@ -522,73 +384,20 @@ func TestTranslateAnthropicToOpenAIResponse(t *testing.T) {
 
 func TestTranslateMaxCompletionTokens(t *testing.T) {
 	in := `{"model":"m","max_tokens":32000,"messages":[{"role":"user","content":"q"}]}`
-	got, _, err := anthropicToOpenAIRequest([]byte(in), "up", true)
+	got, err := anthropicToOpenAIRequest([]byte(in), "up", true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	trAssertJSON(t, got, `{"model":"up","max_completion_tokens":32000,"messages":[{"role":"user","content":"q"}]}`)
 }
 
-func TestTranslateLongToolNames(t *testing.T) {
-	long := "mcp__plugin_some-long-plugin-name_google-drive__get_shared_drive_metadata"
-	short := shortToolName(long)
-	if len(long) <= maxOpenAIToolName || len(short) != maxOpenAIToolName {
-		t.Fatalf("len(long) = %d, len(short) = %d", len(long), len(short))
-	}
-	if shortToolName(long) != short || shortToolName(long+"x") == short {
-		t.Fatal("short names must be stable and differ for different names")
-	}
-	if shortToolName("get") != "get" {
-		t.Fatal("a name within the limit must stay as is")
-	}
-
-	in := `{"model":"m","max_tokens":10,"messages":[
-		{"role":"user","content":"q"},
-		{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"` + long + `","input":{}}]},
-		{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}],
-		"tools":[{"name":"` + long + `","input_schema":{"type":"object"}},{"name":"get","input_schema":{"type":"object"}}],
-		"tool_choice":{"type":"tool","name":"` + long + `"}}`
-	got, names, err := anthropicToOpenAIRequest([]byte(in), "up", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	trAssertJSON(t, got, `{"model":"up","max_tokens":10,"messages":[
-		{"role":"user","content":"q"},
-		{"role":"assistant","content":null,"tool_calls":[{"id":"t1","type":"function","function":{"name":"`+short+`","arguments":"{}"}}]},
-		{"role":"tool","tool_call_id":"t1","content":"ok"}],
-		"tools":[{"type":"function","function":{"name":"`+short+`","parameters":{"type":"object"}}},
-			{"type":"function","function":{"name":"get","parameters":{"type":"object"}}}],
-		"tool_choice":{"type":"function","function":{"name":"`+short+`"}}}`)
-	if len(names) != 1 || names[short] != long {
-		t.Fatalf("names = %v", names)
-	}
-
-	resp := `{"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
-		{"id":"c1","type":"function","function":{"name":"` + short + `","arguments":"{}"}},
-		{"id":"c2","type":"function","function":{"name":"get","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`
-	out, err := openAIToAnthropicResponse([]byte(resp), "client", names)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var msg anthropicResponse
-	if err := json.Unmarshal(out, &msg); err != nil || len(msg.Content) != 2 {
-		t.Fatalf("unexpected output %s (%v)", out, err)
-	}
-	if msg.Content[0].Name != long || msg.Content[1].Name != "get" {
-		t.Errorf("tool names = %q, %q", msg.Content[0].Name, msg.Content[1].Name)
-	}
-}
-
 func TestTranslateMalformedInput(t *testing.T) {
 	converters := map[string]func([]byte, string) ([]byte, error){
 		"anthropicToOpenAIRequest": func(b []byte, m string) ([]byte, error) {
-			out, _, err := anthropicToOpenAIRequest(b, m, false)
-			return out, err
+			return anthropicToOpenAIRequest(b, m, false)
 		},
-		"openAIToAnthropicRequest": openAIToAnthropicRequest,
-		"openAIToAnthropicResponse": func(b []byte, m string) ([]byte, error) {
-			return openAIToAnthropicResponse(b, m, nil)
-		},
+		"openAIToAnthropicRequest":  openAIToAnthropicRequest,
+		"openAIToAnthropicResponse": openAIToAnthropicResponse,
 		"anthropicToOpenAIResponse": anthropicToOpenAIResponse,
 	}
 	cases := []struct{ name, conv, in string }{
@@ -598,7 +407,6 @@ func TestTranslateMalformedInput(t *testing.T) {
 		{"bad JSON", "anthropicToOpenAIResponse", `not json`},
 		{"numeric content", "anthropicToOpenAIRequest", `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":42}]}`},
 		{"object system", "anthropicToOpenAIRequest", `{"model":"m","max_tokens":1,"system":{"a":1},"messages":[]}`},
-		{"numeric tool_result content", "anthropicToOpenAIRequest", `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":1}]}]}`},
 		{"numeric content", "openAIToAnthropicRequest", `{"model":"m","messages":[{"role":"user","content":42}]}`},
 		{"object system content", "openAIToAnthropicRequest", `{"model":"m","messages":[{"role":"system","content":{"a":1}}]}`},
 		{"numeric stop", "openAIToAnthropicRequest", `{"model":"m","stop":1,"messages":[]}`},
@@ -615,7 +423,7 @@ func TestTranslateMalformedInput(t *testing.T) {
 }
 
 func TestTranslateEmptyMessages(t *testing.T) {
-	got, _, err := anthropicToOpenAIRequest([]byte(`{"model":"m","max_tokens":1,"messages":[]}`), "up", false)
+	got, err := anthropicToOpenAIRequest([]byte(`{"model":"m","max_tokens":1,"messages":[]}`), "up", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -628,29 +436,21 @@ func TestTranslateEmptyMessages(t *testing.T) {
 }
 
 func TestTranslateStopReasonMaps(t *testing.T) {
-	toAnthropic := []struct {
-		finish     string
-		hadToolUse bool
-		want       string
-	}{
-		{"tool_calls", false, "tool_use"},
-		{"function_call", false, "tool_use"},
-		{"length", false, "max_tokens"},
-		{"length", true, "max_tokens"},
-		{"content_filter", false, "refusal"},
-		{"stop", false, "end_turn"},
-		{"stop", true, "tool_use"},
-		{"", false, "end_turn"},
-		{"", true, "tool_use"},
-		{"something_new", false, "end_turn"},
+	toAnthropic := map[string]string{
+		"length":         "max_tokens",
+		"content_filter": "refusal",
+		"stop":           "end_turn",
+		"":               "end_turn",
+		"tool_calls":     "end_turn",
+		"something_new":  "end_turn",
 	}
-	for _, c := range toAnthropic {
-		if got := anthropicStopReason(c.finish, c.hadToolUse); got != c.want {
-			t.Errorf("anthropicStopReason(%q, %v) = %q, want %q", c.finish, c.hadToolUse, got, c.want)
+	for in, want := range toAnthropic {
+		if got := anthropicStopReason(in); got != want {
+			t.Errorf("anthropicStopReason(%q) = %q, want %q", in, got, want)
 		}
 	}
 	toOpenAI := map[string]string{
-		"tool_use":                      "tool_calls",
+		"tool_use":                      "stop",
 		"max_tokens":                    "length",
 		"model_context_window_exceeded": "length",
 		"refusal":                       "content_filter",
@@ -724,6 +524,17 @@ func TestTranslateUpstreamErrorMessage(t *testing.T) {
 				t.Errorf("got %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+func TestTranslateJSONSet(t *testing.T) {
+	for raw, want := range map[string]bool{
+		``: false, `null`: false, ` null `: false, `""`: false, `[]`: false, `[ ]`: false, `{}`: false, "{\n}": false,
+		`"none"`: true, `[1]`: true, `{"a":1}`: true, `0`: true, `false`: true,
+	} {
+		if got := jsonSet(json.RawMessage(raw)); got != want {
+			t.Errorf("jsonSet(%q) = %v, want %v", raw, got, want)
+		}
 	}
 }
 

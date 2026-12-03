@@ -188,6 +188,10 @@ func (s *server) handleProxy(in apiFormat, embeddings bool) http.HandlerFunc {
 			StreamOptions *struct {
 				IncludeUsage bool `json:"include_usage"`
 			} `json:"stream_options"`
+			Tools        json.RawMessage `json:"tools"`
+			ToolChoice   json.RawMessage `json:"tool_choice"`
+			Functions    json.RawMessage `json:"functions"`     // legacy OpenAI tools
+			FunctionCall json.RawMessage `json:"function_call"` // legacy OpenAI tool_choice
 		}
 		if err := json.Unmarshal(body, &head); err != nil {
 			fail(http.StatusBadRequest, "invalid JSON body")
@@ -198,6 +202,13 @@ func (s *server) handleProxy(in apiFormat, embeddings bool) http.HandlerFunc {
 			return
 		}
 		l.model, l.stream = head.Model, head.Stream
+		// Checked on passthrough too, so a provider never runs tools for a
+		// client: mtllm serves chat and embeddings only.
+		if !embeddings && (jsonSet(head.Tools) || jsonSet(head.ToolChoice) ||
+			in == formatOpenAI && (jsonSet(head.Functions) || jsonSet(head.FunctionCall))) {
+			fail(http.StatusBadRequest, errToolCalls.Error())
+			return
+		}
 		includeUsage := head.StreamOptions != nil && head.StreamOptions.IncludeUsage
 
 		name, p, upstreamModel, err := s.cfg.resolve(head.Model)
@@ -213,18 +224,21 @@ func (s *server) handleProxy(in apiFormat, embeddings bool) http.HandlerFunc {
 
 		same := in == p.Type
 		var upBody []byte
-		var toolNames map[string]string // shortened tool name -> original
 		switch {
 		case same:
 			upBody, err = setModel(body, upstreamModel)
 		case in == formatOpenAI:
 			upBody, err = openAIToAnthropicRequest(body, upstreamModel)
 		default:
-			upBody, toolNames, err = anthropicToOpenAIRequest(body, upstreamModel, isOpenAIItself(p.BaseURL))
+			upBody, err = anthropicToOpenAIRequest(body, upstreamModel, isOpenAIItself(p.BaseURL))
 		}
 		if err != nil {
 			l.err = err
-			fail(http.StatusBadRequest, "invalid request: "+err.Error())
+			msg := "invalid request: " + err.Error()
+			if errors.Is(err, errToolCalls) {
+				msg = errToolCalls.Error()
+			}
+			fail(http.StatusBadRequest, msg)
 			return
 		}
 
@@ -291,7 +305,7 @@ func (s *server) handleProxy(in apiFormat, embeddings bool) http.HandlerFunc {
 			w.WriteHeader(http.StatusOK)
 			l.status = http.StatusOK
 			if in == formatAnthropic {
-				l.err = streamOpenAIToAnthropic(w, resp.Body, head.Model, toolNames)
+				l.err = streamOpenAIToAnthropic(w, resp.Body, head.Model)
 			} else {
 				l.err = streamAnthropicToOpenAI(w, resp.Body, head.Model, includeUsage)
 			}
@@ -304,7 +318,7 @@ func (s *server) handleProxy(in apiFormat, embeddings bool) http.HandlerFunc {
 			}
 			var out []byte
 			if in == formatAnthropic {
-				out, err = openAIToAnthropicResponse(raw, head.Model, toolNames)
+				out, err = openAIToAnthropicResponse(raw, head.Model)
 			} else {
 				out, err = anthropicToOpenAIResponse(raw, head.Model)
 			}
@@ -327,15 +341,36 @@ func isOpenAIItself(baseURL string) bool {
 	return err == nil && strings.EqualFold(u.Hostname(), "api.openai.com")
 }
 
+// openCodeSessionHeader carries the conversation's session ID that OpenCode
+// Go requires on every request.
+const openCodeSessionHeader = "X-Opencode-Session"
+
+// isOpenCodeGo reports whether baseURL is the OpenCode Go API, which
+// rejects requests without an x-opencode-session header.
+func isOpenCodeGo(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	return err == nil && strings.EqualFold(u.Scheme, "https") && strings.EqualFold(u.Hostname(), "opencode.ai") &&
+		(u.Path == "/inference/go" || strings.HasPrefix(u.Path, "/inference/go/"))
+}
+
 // upstreamRequest builds the provider request to base_url plus path, with
 // headers made from scratch. Client anthropic-* headers are copied only on
 // Anthropic passthrough; the client's own auth headers are never forwarded.
+// OpenCode Go gets the client's x-opencode-session, or a new ID when the
+// client sent none.
 func (s *server) upstreamRequest(r *http.Request, p *provider, path string, body []byte, passthrough bool) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, p.BaseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if isOpenCodeGo(p.BaseURL) {
+		session := r.Header.Get(openCodeSessionHeader)
+		if session == "" {
+			session = newID("ses_")
+		}
+		req.Header.Set(openCodeSessionHeader, session)
+	}
 	if p.Type == formatOpenAI {
 		if p.APIKey != "" {
 			req.Header.Set("Authorization", "Bearer "+p.APIKey)

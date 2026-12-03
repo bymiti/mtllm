@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,7 +18,6 @@ const (
 	e2eClientKey = "e2e-client-key"
 	e2eOAKey     = "e2e-openai-provider-key"
 	e2eANKey     = "e2e-anthropic-provider-key"
-	e2eSchema    = `{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}`
 )
 
 // ---- mock upstreams ----
@@ -32,7 +30,7 @@ type e2eSeen struct {
 }
 
 // e2eMock is a mock provider of one wire format. It answers with canned
-// JSON or SSE picked by the request's stream flag and whether it has tools.
+// JSON or SSE picked by the request's stream flag.
 // It never calls t.Fatal; a wrong path or key gets a 404 or 401 so the
 // test fails on the client side.
 type e2eMock struct {
@@ -61,9 +59,8 @@ func (m *e2eMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Model  string          `json:"model"`
-		Stream bool            `json:"stream"`
-		Tools  json.RawMessage `json:"tools"`
+		Model  string `json:"model"`
+		Stream bool   `json:"stream"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		http.Error(w, `{"error":{"message":"mock: bad JSON"}}`, http.StatusBadRequest)
@@ -76,14 +73,13 @@ func (m *e2eMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(e2eLimitedBody))
 		return
 	}
-	tools := len(req.Tools) > 0
 	if req.Stream {
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte(e2eCannedStream(m.format, tools)))
+		_, _ = w.Write([]byte(e2eCannedStream(m.format)))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte(e2eCannedJSON(m.format, tools)))
+	_, _ = w.Write([]byte(e2eCannedJSON(m.format)))
 }
 
 // last returns the most recent request and how many were received.
@@ -103,41 +99,25 @@ func (m *e2eMock) count() int {
 
 const e2eLimitedBody = `{"error":{"type":"rate_limit_error","message":"slow down"}}`
 
-// e2eCannedJSON is a mock non-streaming reply. The OpenAI mock answers
-// "Hello from OpenAI" or calls get_weather(Hanoi) after "Let me check.";
-// the Anthropic mock does the same with "Hello from Anthropic" / "Checking.".
-func e2eCannedJSON(format apiFormat, tools bool) string {
-	switch {
-	case format == formatOpenAI && !tools:
+// e2eCannedJSON is a mock non-streaming reply: "Hello from OpenAI" or
+// "Hello from Anthropic".
+func e2eCannedJSON(format apiFormat) string {
+	if format == formatOpenAI {
 		return `{"id":"chatcmpl-up","object":"chat.completion","created":1,"model":"gpt-up",
 			"choices":[{"index":0,"message":{"role":"assistant","content":"Hello from OpenAI"},"finish_reason":"stop"}],
 			"usage":{"prompt_tokens":11,"completion_tokens":5,"total_tokens":16}}`
-	case format == formatOpenAI:
-		return `{"id":"chatcmpl-up","object":"chat.completion","created":1,"model":"gpt-up",
-			"choices":[{"index":0,"message":{"role":"assistant","content":"Let me check.",
-				"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Hanoi\"}"}}]},
-				"finish_reason":"tool_calls"}],
-			"usage":{"prompt_tokens":11,"completion_tokens":5,"total_tokens":16}}`
-	case !tools:
-		return `{"id":"msg_up1","type":"message","role":"assistant","model":"claude-up",
-			"content":[{"type":"text","text":"Hello from Anthropic"}],
-			"stop_reason":"end_turn","stop_sequence":null,
-			"usage":{"input_tokens":9,"output_tokens":4,"cache_read_input_tokens":3}}`
-	default:
-		return `{"id":"msg_up1","type":"message","role":"assistant","model":"claude-up",
-			"content":[{"type":"text","text":"Checking."},
-				{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city":"Hanoi"}}],
-			"stop_reason":"tool_use","stop_sequence":null,
-			"usage":{"input_tokens":9,"output_tokens":4,"cache_read_input_tokens":3}}`
 	}
+	return `{"id":"msg_up1","type":"message","role":"assistant","model":"claude-up",
+		"content":[{"type":"text","text":"Hello from Anthropic"}],
+		"stop_reason":"end_turn","stop_sequence":null,
+		"usage":{"input_tokens":9,"output_tokens":4,"cache_read_input_tokens":3}}`
 }
 
 // e2eCannedStream is the streaming form of e2eCannedJSON, written the way
-// real providers write it: an OpenAI keep-alive comment, a role chunk, tool
-// arguments in fragments and a usage chunk after the finish chunk; Anthropic
-// event: lines, a ping, an empty first partial_json and usage in
-// message_delta.
-func e2eCannedStream(format apiFormat, tools bool) string {
+// real providers write it: an OpenAI keep-alive comment, a role chunk and a
+// usage chunk after the finish chunk; Anthropic event: lines, a ping and
+// usage in message_delta.
+func e2eCannedStream(format apiFormat) string {
 	var b strings.Builder
 	if format == formatOpenAI {
 		chunk := func(choice string) {
@@ -145,18 +125,9 @@ func e2eCannedStream(format apiFormat, tools bool) string {
 		}
 		b.WriteString(": keep-alive\n\n")
 		chunk(`{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}`)
-		finish := "stop"
-		if tools {
-			chunk(`{"index":0,"delta":{"content":"Let me check."},"finish_reason":null}`)
-			chunk(`{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}`)
-			chunk(`{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]},"finish_reason":null}`)
-			chunk(`{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Hanoi\"}"}}]},"finish_reason":null}`)
-			finish = "tool_calls"
-		} else {
-			chunk(`{"index":0,"delta":{"content":"Hello"},"finish_reason":null}`)
-			chunk(`{"index":0,"delta":{"content":" from OpenAI"},"finish_reason":null}`)
-		}
-		chunk(`{"index":0,"delta":{},"finish_reason":"` + finish + `"}`)
+		chunk(`{"index":0,"delta":{"content":"Hello"},"finish_reason":null}`)
+		chunk(`{"index":0,"delta":{"content":" from OpenAI"},"finish_reason":null}`)
+		chunk(`{"index":0,"delta":{},"finish_reason":"stop"}`)
 		b.WriteString(`data: {"id":"chatcmpl-up","object":"chat.completion.chunk","created":1,"model":"gpt-up","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":5,"total_tokens":16}}` + "\n\n")
 		b.WriteString("data: [DONE]\n\n")
 		return b.String()
@@ -168,22 +139,10 @@ func e2eCannedStream(format apiFormat, tools bool) string {
 	event("message_start", `{"type":"message_start","message":{"id":"msg_up1","type":"message","role":"assistant","model":"claude-up","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":9,"output_tokens":1,"cache_read_input_tokens":3}}}`)
 	event("ping", `{"type":"ping"}`)
 	event("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
-	stop := "end_turn"
-	if tools {
-		event("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Checking."}}`)
-		event("content_block_stop", `{"type":"content_block_stop","index":0}`)
-		event("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{}}}`)
-		event("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}}`)
-		event("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"city\":"}}`)
-		event("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"Hanoi\"}"}}`)
-		event("content_block_stop", `{"type":"content_block_stop","index":1}`)
-		stop = "tool_use"
-	} else {
-		event("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}`)
-		event("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" from Anthropic"}}`)
-		event("content_block_stop", `{"type":"content_block_stop","index":0}`)
-	}
-	event("message_delta", `{"type":"message_delta","delta":{"stop_reason":"`+stop+`","stop_sequence":null},"usage":{"output_tokens":4}}`)
+	event("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}`)
+	event("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" from Anthropic"}}`)
+	event("content_block_stop", `{"type":"content_block_stop","index":0}`)
+	event("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":4}}`)
 	event("message_stop", `{"type":"message_stop"}`)
 	return b.String()
 }
@@ -274,9 +233,9 @@ func e2eRoute(in apiFormat) (string, map[string]string) {
 
 // ---- client requests ----
 
-// e2eRequest builds a client request. The tools form carries a finished
-// tool round trip (call, result) and asks again, as an agent loop does.
-func e2eRequest(in apiFormat, model string, stream, tools bool) string {
+// e2eRequest builds a client request: a multi-turn conversation with a
+// system prompt, as a chat client sends it.
+func e2eRequest(in apiFormat, model string, stream bool) string {
 	m := map[string]any{"model": model, "max_tokens": 1024}
 	if stream {
 		m["stream"] = true
@@ -286,30 +245,17 @@ func e2eRequest(in apiFormat, model string, stream, tools bool) string {
 		if stream {
 			m["stream_options"] = map[string]any{"include_usage": true}
 		}
-		if !tools {
-			m["messages"] = raw(`[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"}]`)
-		} else {
-			m["messages"] = raw(`[
-				{"role":"system","content":"Be brief."},
-				{"role":"user","content":"Weather in Hue?"},
-				{"role":"assistant","content":null,"tool_calls":[{"id":"call_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Hue\"}"}}]},
-				{"role":"tool","tool_call_id":"call_0","content":"Sunny"},
-				{"role":"user","content":"And Hanoi?"}]`)
-			m["tools"] = raw(`[{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":` + e2eSchema + `}}]`)
-			m["tool_choice"] = "auto"
-		}
+		m["messages"] = raw(`[
+			{"role":"system","content":"Be brief."},
+			{"role":"user","content":"Hi"},
+			{"role":"assistant","content":"Hello."},
+			{"role":"user","content":"Again?"}]`)
 	} else {
 		m["system"] = raw(`[{"type":"text","text":"Be brief.","cache_control":{"type":"ephemeral"}}]`)
-		if !tools {
-			m["messages"] = raw(`[{"role":"user","content":"Hi"}]`)
-		} else {
-			m["messages"] = raw(`[
-				{"role":"user","content":[{"type":"text","text":"Weather in Hue?"}]},
-				{"role":"assistant","content":[{"type":"text","text":"Checking."},{"type":"tool_use","id":"toolu_0","name":"get_weather","input":{"city":"Hue"}}]},
-				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_0","content":"Sunny"},{"type":"text","text":"And Hanoi?","cache_control":{"type":"ephemeral"}}]}]`)
-			m["tools"] = raw(`[{"name":"get_weather","description":"Weather","input_schema":` + e2eSchema + `}]`)
-			m["tool_choice"] = map[string]any{"type": "auto"}
-		}
+		m["messages"] = raw(`[
+			{"role":"user","content":"Hi"},
+			{"role":"assistant","content":[{"type":"text","text":"Hello."}]},
+			{"role":"user","content":[{"type":"text","text":"Again?","cache_control":{"type":"ephemeral"}}]}]`)
 	}
 	b, _ := json.Marshal(m)
 	return string(b)
@@ -317,25 +263,18 @@ func e2eRequest(in apiFormat, model string, stream, tools bool) string {
 
 // e2eTranslatedRequest is what the upstream must receive when the request
 // is translated to the other format.
-func e2eTranslatedRequest(in apiFormat, stream, tools bool) string {
+func e2eTranslatedRequest(in apiFormat, stream bool) string {
 	if in == formatAnthropic { // to OpenAI
 		m := map[string]any{"model": "gpt-up", "max_tokens": 1024}
 		if stream {
 			m["stream"] = true
 			m["stream_options"] = map[string]any{"include_usage": true}
 		}
-		if !tools {
-			m["messages"] = json.RawMessage(`[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"}]`)
-		} else {
-			m["messages"] = json.RawMessage(`[
-				{"role":"system","content":"Be brief."},
-				{"role":"user","content":"Weather in Hue?"},
-				{"role":"assistant","content":"Checking.","tool_calls":[{"id":"toolu_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Hue\"}"}}]},
-				{"role":"tool","tool_call_id":"toolu_0","content":"Sunny"},
-				{"role":"user","content":"And Hanoi?"}]`)
-			m["tools"] = json.RawMessage(`[{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":` + e2eSchema + `}}]`)
-			m["tool_choice"] = "auto"
-		}
+		m["messages"] = json.RawMessage(`[
+			{"role":"system","content":"Be brief."},
+			{"role":"user","content":"Hi"},
+			{"role":"assistant","content":"Hello."},
+			{"role":"user","content":"Again?"}]`)
 		b, _ := json.Marshal(m)
 		return string(b)
 	}
@@ -344,16 +283,10 @@ func e2eTranslatedRequest(in apiFormat, stream, tools bool) string {
 	if stream {
 		m["stream"] = true
 	}
-	if !tools {
-		m["messages"] = json.RawMessage(`[{"role":"user","content":[{"type":"text","text":"Hi"}]}]`)
-	} else {
-		m["messages"] = json.RawMessage(`[
-			{"role":"user","content":[{"type":"text","text":"Weather in Hue?"}]},
-			{"role":"assistant","content":[{"type":"tool_use","id":"call_0","name":"get_weather","input":{"city":"Hue"}}]},
-			{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_0","content":"Sunny"},{"type":"text","text":"And Hanoi?"}]}]`)
-		m["tools"] = json.RawMessage(`[{"name":"get_weather","description":"Weather","input_schema":` + e2eSchema + `}]`)
-		m["tool_choice"] = map[string]any{"type": "auto"}
-	}
+	m["messages"] = json.RawMessage(`[
+		{"role":"user","content":[{"type":"text","text":"Hi"}]},
+		{"role":"assistant","content":[{"type":"text","text":"Hello."}]},
+		{"role":"user","content":[{"type":"text","text":"Again?"}]}]`)
 	b, _ := json.Marshal(m)
 	return string(b)
 }
@@ -363,8 +296,7 @@ func e2eTranslatedRequest(in apiFormat, stream, tools bool) string {
 // e2eReply is a client response reduced to what the tests compare.
 type e2eReply struct {
 	model, text, stop       string
-	toolID, toolName, args  string // the first tool call; args compacted
-	inTokens, outTokens     int    // input/prompt and output/completion
+	inTokens, outTokens     int // input/prompt and output/completion
 	hasUsage, streamWasDone bool
 }
 
@@ -396,15 +328,6 @@ func e2eEvents(t *testing.T, body string) []sseEvent {
 	return evs
 }
 
-func e2eCompact(t *testing.T, s string) string {
-	t.Helper()
-	var b bytes.Buffer
-	if err := json.Compact(&b, []byte(s)); err != nil {
-		t.Fatalf("arguments %q are not JSON: %v", s, err)
-	}
-	return b.String()
-}
-
 // e2eParse reduces a successful client response of format in.
 func e2eParse(t *testing.T, in apiFormat, stream bool, body []byte) e2eReply {
 	t.Helper()
@@ -417,9 +340,8 @@ func e2eParse(t *testing.T, in apiFormat, stream bool, body []byte) e2eReply {
 			Model   string `json:"model"`
 			Choices []struct {
 				Message struct {
-					Role      string           `json:"role"`
-					Content   *string          `json:"content"`
-					ToolCalls []openAIToolCall `json:"tool_calls"`
+					Role    string  `json:"role"`
+					Content *string `json:"content"`
 				} `json:"message"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
@@ -436,13 +358,6 @@ func e2eParse(t *testing.T, in apiFormat, stream bool, body []byte) e2eReply {
 		if c.Message.Content != nil {
 			r.text = *c.Message.Content
 		}
-		if len(c.Message.ToolCalls) > 0 {
-			tc := c.Message.ToolCalls[0]
-			if tc.Type != "function" {
-				t.Errorf("tool call type %q", tc.Type)
-			}
-			r.toolID, r.toolName, r.args = tc.ID, tc.Function.Name, e2eCompact(t, tc.Function.Arguments)
-		}
 		if resp.Usage != nil {
 			r.hasUsage, r.inTokens, r.outTokens = true, resp.Usage.PromptTokens, resp.Usage.CompletionTokens
 		}
@@ -457,13 +372,8 @@ func e2eParse(t *testing.T, in apiFormat, stream bool, body []byte) e2eReply {
 		}
 		r.model, r.stop = resp.Model, resp.StopReason
 		for _, b := range resp.Content {
-			switch b.Type {
-			case "text":
+			if b.Type == "text" {
 				r.text += b.Text
-			case "tool_use":
-				if r.toolID == "" {
-					r.toolID, r.toolName, r.args = b.ID, b.Name, e2eCompact(t, string(b.Input))
-				}
 			}
 		}
 		r.hasUsage, r.inTokens, r.outTokens = true, resp.Usage.InputTokens, resp.Usage.OutputTokens
@@ -481,9 +391,6 @@ func e2eParse(t *testing.T, in apiFormat, stream bool, body []byte) e2eReply {
 				t.Errorf("finish chunks: %v", res.finishes)
 			}
 		}
-		if tc, ok := res.tools[0]; ok {
-			r.toolID, r.toolName, r.args = tc[0], tc[1], e2eCompact(t, tc[2])
-		}
 		if res.usage != nil {
 			r.hasUsage, r.inTokens, r.outTokens = true, num(res.usage["prompt_tokens"]), num(res.usage["completion_tokens"])
 		}
@@ -496,22 +403,12 @@ func e2eParse(t *testing.T, in apiFormat, stream bool, body []byte) e2eReply {
 		msg, _ := evs[0].data["message"].(map[string]any)
 		r.model, _ = msg["model"].(string)
 		r.streamWasDone = true
-		var args string
 		for _, ev := range evs {
 			switch ev.name {
-			case "content_block_start":
-				cb := ev.data["content_block"].(map[string]any)
-				if cb["type"] == "tool_use" && r.toolID == "" {
-					r.toolID, _ = cb["id"].(string)
-					r.toolName, _ = cb["name"].(string)
-				}
 			case "content_block_delta":
 				d := ev.data["delta"].(map[string]any)
-				switch d["type"] {
-				case "text_delta":
+				if d["type"] == "text_delta" {
 					r.text += d["text"].(string)
-				case "input_json_delta":
-					args += d["partial_json"].(string)
 				}
 			case "message_delta":
 				d := ev.data["delta"].(map[string]any)
@@ -524,9 +421,6 @@ func e2eParse(t *testing.T, in apiFormat, stream bool, body []byte) e2eReply {
 				}
 			}
 		}
-		if r.toolID != "" {
-			r.args = e2eCompact(t, args)
-		}
 	}
 	return r
 }
@@ -534,24 +428,21 @@ func e2eParse(t *testing.T, in apiFormat, stream bool, body []byte) e2eReply {
 // ---- tests ----
 
 // TestE2EMatrix runs every inbound format against every provider type,
-// streaming and not, with and without a tool round trip.
+// streaming and not.
 func TestE2EMatrix(t *testing.T) {
 	env := e2eStart(t)
 	for _, in := range []apiFormat{formatOpenAI, formatAnthropic} {
 		for _, prov := range []apiFormat{formatOpenAI, formatAnthropic} {
 			for _, stream := range []bool{false, true} {
-				for _, tools := range []bool{false, true} {
-					name := fmt.Sprintf("%s_to_%s/stream=%v/tools=%v", in, prov, stream, tools)
-					t.Run(name, func(t *testing.T) {
-						e2eRunCase(t, env, in, prov, stream, tools)
-					})
-				}
+				t.Run(fmt.Sprintf("%s_to_%s/stream=%v", in, prov, stream), func(t *testing.T) {
+					e2eRunCase(t, env, in, prov, stream)
+				})
 			}
 		}
 	}
 }
 
-func e2eRunCase(t *testing.T, env *e2eEnv, in, prov apiFormat, stream, tools bool) {
+func e2eRunCase(t *testing.T, env *e2eEnv, in, prov apiFormat, stream bool) {
 	// The OpenAI provider is reached through an alias, the Anthropic one by
 	// provider/model.
 	model, upModel, mock := "client-model", "gpt-up", env.oa
@@ -559,7 +450,7 @@ func e2eRunCase(t *testing.T, env *e2eEnv, in, prov apiFormat, stream, tools boo
 		model, upModel, mock = "an/claude-up", "claude-up", env.an
 	}
 	same := in == prov
-	reqBody := e2eRequest(in, model, stream, tools)
+	reqBody := e2eRequest(in, model, stream)
 	path, header := e2eRoute(in)
 	status, h, body := env.do(t, http.MethodPost, path, reqBody, header)
 	if status != http.StatusOK {
@@ -598,7 +489,7 @@ func e2eRunCase(t *testing.T, env *e2eEnv, in, prov apiFormat, stream, tools boo
 		wantBody, _ := json.Marshal(want)
 		coreJSONEqual(t, seen.body, wantBody) // cache_control and the rest kept as sent
 	} else {
-		coreJSONEqual(t, seen.body, []byte(e2eTranslatedRequest(in, stream, tools)))
+		coreJSONEqual(t, seen.body, []byte(e2eTranslatedRequest(in, stream)))
 	}
 
 	// What the client received.
@@ -607,8 +498,8 @@ func e2eRunCase(t *testing.T, env *e2eEnv, in, prov apiFormat, stream, tools boo
 		t.Errorf("content-type = %q", ct)
 	}
 	if same {
-		if want := e2eCannedJSON(prov, tools); stream {
-			want = e2eCannedStream(prov, tools)
+		if want := e2eCannedJSON(prov); stream {
+			want = e2eCannedStream(prov)
 			if string(body) != want {
 				t.Errorf("stream not passed through byte for byte:\n%s", body)
 			}
@@ -629,21 +520,9 @@ func e2eRunCase(t *testing.T, env *e2eEnv, in, prov apiFormat, stream, tools boo
 	if prov == formatAnthropic {
 		want.text = "Hello from Anthropic"
 	}
-	if tools {
-		want.text, want.toolID, want.toolName, want.args = "Let me check.", "call_1", "get_weather", `{"city":"Hanoi"}`
-		if prov == formatAnthropic {
-			want.text, want.toolID = "Checking.", "toolu_1"
-		}
-	}
-	switch {
-	case in == formatOpenAI && tools:
-		want.stop = "tool_calls"
-	case in == formatOpenAI:
+	want.stop = "end_turn"
+	if in == formatOpenAI {
 		want.stop = "stop"
-	case tools:
-		want.stop = "tool_use"
-	default:
-		want.stop = "end_turn"
 	}
 	// Passthrough echoes the upstream's model; translation echoes the client's.
 	want.model = model
@@ -677,7 +556,7 @@ func TestE2ERouting(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			path, header := e2eRoute(formatOpenAI)
-			status, _, body := env.do(t, http.MethodPost, path, e2eRequest(formatOpenAI, c.model, false, false), header)
+			status, _, body := env.do(t, http.MethodPost, path, e2eRequest(formatOpenAI, c.model, false), header)
 			if status != http.StatusOK {
 				t.Fatalf("status = %d, body %s", status, body)
 			}
@@ -702,7 +581,7 @@ func TestE2EUnknownModel(t *testing.T) {
 			t.Run(string(in)+"/"+model, func(t *testing.T) {
 				before := env.oa.count() + env.an.count()
 				path, header := e2eRoute(in)
-				status, _, body := env.do(t, http.MethodPost, path, e2eRequest(in, model, false, false), header)
+				status, _, body := env.do(t, http.MethodPost, path, e2eRequest(in, model, false), header)
 				if status != http.StatusNotFound {
 					t.Fatalf("status = %d, want 404, body %s", status, body)
 				}
@@ -740,7 +619,7 @@ func TestE2EAuthRejected(t *testing.T) {
 			before := env.oa.count() + env.an.count()
 			body := ""
 			if c.method == http.MethodPost {
-				body = e2eRequest(c.in, "client-model", false, false)
+				body = e2eRequest(c.in, "client-model", false)
 			}
 			status, _, resp := env.do(t, c.method, c.path, body, c.header)
 			if status != http.StatusUnauthorized {
@@ -756,6 +635,122 @@ func TestE2EAuthRejected(t *testing.T) {
 	}
 }
 
+// e2eWithFields returns the client request with extra top-level fields set
+// from raw JSON values.
+func e2eWithFields(t *testing.T, in apiFormat, model string, fields map[string]string) string {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(e2eRequest(in, model, false)), &m); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range fields {
+		m[k] = json.RawMessage(v)
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+// e2eWantToolsRejected checks a 400 in the client's error shape carrying the
+// exact tool message, with no upstream call.
+func e2eWantToolsRejected(t *testing.T, env *e2eEnv, in apiFormat, body string) {
+	t.Helper()
+	before := env.oa.count() + env.an.count()
+	path, header := e2eRoute(in)
+	status, _, resp := env.do(t, http.MethodPost, path, body, header)
+	if status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400, body %s", status, resp)
+	}
+	if typ := coreErrorType(t, in, resp); typ != "invalid_request_error" {
+		t.Errorf("error type = %q", typ)
+	}
+	var e struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(resp, &e); err != nil || e.Error.Message != "tool calls are not supported" {
+		t.Errorf("error message = %q, body %s", e.Error.Message, resp)
+	}
+	if env.oa.count()+env.an.count() != before {
+		t.Error("an upstream was called")
+	}
+}
+
+// TestE2EToolsRejected sends tool fields on both routes to both provider
+// types, passthrough and translated: each is a 400 before any upstream call.
+func TestE2EToolsRejected(t *testing.T) {
+	env := e2eStart(t)
+	fields := map[apiFormat][]struct{ name, value string }{
+		formatOpenAI: {
+			{"tools", `[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]`},
+			{"tool_choice", `"none"`},
+			{"tool_choice", `{"type":"function","function":{"name":"f"}}`},
+			{"functions", `[{"name":"f","parameters":{"type":"object"}}]`},
+			{"function_call", `"auto"`},
+		},
+		formatAnthropic: {
+			{"tools", `[{"name":"f","input_schema":{"type":"object"}}]`},
+			{"tools", `[{"type":"web_search_20250305","name":"web_search"}]`},
+			{"tool_choice", `{"type":"auto"}`},
+		},
+	}
+	for _, in := range []apiFormat{formatOpenAI, formatAnthropic} {
+		for _, model := range []string{"client-model", "an/claude-up"} {
+			for _, f := range fields[in] {
+				t.Run(fmt.Sprintf("%s/%s/%s=%s", in, model, f.name, f.value), func(t *testing.T) {
+					e2eWantToolsRejected(t, env, in, e2eWithFields(t, in, model, map[string]string{f.name: f.value}))
+				})
+			}
+		}
+	}
+}
+
+// TestE2EEmptyToolFieldsAllowed checks that empty or null tool fields are
+// not a tool request and reach the upstream.
+func TestE2EEmptyToolFieldsAllowed(t *testing.T) {
+	env := e2eStart(t)
+	empty := map[string]string{"tools": `[ ]`, "tool_choice": `null`}
+	for _, in := range []apiFormat{formatOpenAI, formatAnthropic} {
+		fields := empty
+		if in == formatOpenAI {
+			fields = map[string]string{"tools": `[]`, "tool_choice": `null`, "functions": `[]`, "function_call": `null`}
+		}
+		for _, model := range []string{"client-model", "an/claude-up"} {
+			t.Run(fmt.Sprintf("%s/%s", in, model), func(t *testing.T) {
+				path, header := e2eRoute(in)
+				status, _, body := env.do(t, http.MethodPost, path, e2eWithFields(t, in, model, fields), header)
+				if status != http.StatusOK {
+					t.Fatalf("status = %d, body %s", status, body)
+				}
+			})
+		}
+	}
+}
+
+// TestE2EToolHistoryRejected sends tool calls in the conversation history,
+// with no tools field, across formats: translation rejects it rather than
+// dropping it.
+func TestE2EToolHistoryRejected(t *testing.T) {
+	env := e2eStart(t)
+	for _, c := range []struct {
+		name, model, messages string
+		in                    apiFormat
+	}{
+		{"anthropic tool_use", "client-model", `[{"role":"user","content":"Hi"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{}}]}]`, formatAnthropic},
+		{"anthropic tool_result", "client-model", `[{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]`, formatAnthropic},
+		{"openai assistant tool_calls", "an/claude-up", `[{"role":"user","content":"Hi"},
+			{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]}]`, formatOpenAI},
+		{"openai tool message", "an/claude-up", `[{"role":"user","content":"Hi"},
+			{"role":"tool","tool_call_id":"c1","content":"ok"}]`, formatOpenAI},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e2eWantToolsRejected(t, env, c.in, e2eWithFields(t, c.in, c.model, map[string]string{"messages": c.messages}))
+		})
+	}
+}
+
 // TestE2EUpstreamError sends a model the mocks rate-limit: a 429 with
 // Retry-After reaches every client, raw on passthrough and in the client's
 // error shape when translated.
@@ -767,7 +762,7 @@ func TestE2EUpstreamError(t *testing.T) {
 				same := (in == formatOpenAI) == (prov == "oa")
 				t.Run(fmt.Sprintf("%s_to_%s/stream=%v", in, prov, stream), func(t *testing.T) {
 					path, header := e2eRoute(in)
-					status, h, body := env.do(t, http.MethodPost, path, e2eRequest(in, prov+"/limited", stream, false), header)
+					status, h, body := env.do(t, http.MethodPost, path, e2eRequest(in, prov+"/limited", stream), header)
 					if status != http.StatusTooManyRequests {
 						t.Fatalf("status = %d, want 429, body %s", status, body)
 					}

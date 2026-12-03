@@ -38,12 +38,14 @@ type config struct {
 // presets fill in type and base_url for providers named after them.
 // Each base_url includes the API version path.
 var presets = map[string]provider{
-	"openai":     {Type: formatOpenAI, BaseURL: "https://api.openai.com/v1"},
-	"anthropic":  {Type: formatAnthropic, BaseURL: "https://api.anthropic.com/v1"},
-	"openrouter": {Type: formatOpenAI, BaseURL: "https://openrouter.ai/api/v1"},
-	"groq":       {Type: formatOpenAI, BaseURL: "https://api.groq.com/openai/v1"},
-	"deepseek":   {Type: formatOpenAI, BaseURL: "https://api.deepseek.com"},
-	"gemini":     {Type: formatOpenAI, BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai"},
+	"openai":       {Type: formatOpenAI, BaseURL: "https://api.openai.com/v1"},
+	"anthropic":    {Type: formatAnthropic, BaseURL: "https://api.anthropic.com/v1"},
+	"openrouter":   {Type: formatOpenAI, BaseURL: "https://openrouter.ai/api/v1"},
+	"gemini":       {Type: formatOpenAI, BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai"},
+	"opencode-zen": {Type: formatOpenAI, BaseURL: "https://opencode.ai/inference/openai/v1"},
+	"opencode-go":  {Type: formatOpenAI, BaseURL: "https://opencode.ai/inference/go/openai/v1"},
+	"zai":          {Type: formatOpenAI, BaseURL: "https://api.z.ai/api/paas/v4"},
+	"zai-coding":   {Type: formatOpenAI, BaseURL: "https://api.z.ai/api/coding/paas/v4"},
 }
 
 // loadConfig reads, expands and validates the config file at path.

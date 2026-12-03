@@ -32,16 +32,14 @@ type openAIChunkChoice struct {
 }
 
 type openAIDelta struct {
-	Role      string           `json:"role,omitempty"`
-	Content   *string          `json:"content,omitempty"` // a pointer so the role chunk can carry ""
-	ToolCalls []openAIToolCall `json:"tool_calls,omitempty"`
+	Role    string  `json:"role,omitempty"`
+	Content *string `json:"content,omitempty"` // a pointer so the role chunk can carry ""
 }
 
 // anthropicEvent is one Anthropic Messages stream event (decode only).
 type anthropicEvent struct {
 	Type         string               `json:"type"`
 	Message      *anthropicResponse   `json:"message"`       // message_start
-	Index        int                  `json:"index"`         // content_block_*
 	ContentBlock *anthropicBlock      `json:"content_block"` // content_block_start
 	Delta        *anthropicEventDelta `json:"delta"`         // content_block_delta, message_delta
 	Usage        *anthropicUsage      `json:"usage"`         // message_delta
@@ -51,10 +49,9 @@ type anthropicEvent struct {
 }
 
 type anthropicEventDelta struct {
-	Type        string `json:"type"`         // text_delta | input_json_delta | thinking_delta | ...
-	Text        string `json:"text"`         // text_delta
-	PartialJSON string `json:"partial_json"` // input_json_delta
-	StopReason  string `json:"stop_reason"`  // message_delta; null decodes to ""
+	Type       string `json:"type"`        // text_delta | thinking_delta | ...
+	Text       string `json:"text"`        // text_delta
+	StopReason string `json:"stop_reason"` // message_delta; null decodes to ""
 }
 
 // ---- SSE reading and writing ----
@@ -70,8 +67,8 @@ func sseNewReader(r io.Reader) *sseReader {
 }
 
 // next returns the next data payload, or io.EOF at the end of the stream.
-// bufio.Reader.ReadBytes grows as needed, so long lines (large tool
-// arguments) are fine, unlike a default bufio.Scanner.
+// bufio.Reader.ReadBytes grows as needed, so long lines are fine, unlike a
+// default bufio.Scanner.
 func (s *sseReader) next() ([]byte, error) {
 	for {
 		line, err := s.r.ReadBytes('\n')
@@ -160,57 +157,31 @@ const streamMalformed = "upstream sent a malformed stream event"
 // ---- OpenAI chunks -> Anthropic events ----
 
 // streamOpenAIToAnthropic reads an OpenAI chat.completion.chunk SSE stream
-// and writes Anthropic SSE events. model is the name the client sent;
-// toolNames maps shortened tool names back to the originals.
+// and writes Anthropic SSE events. model is the name the client sent. The
+// reply text becomes one text block.
 //
 // A stream that breaks or ends before a finish_reason ends with an error
 // event, so the client never takes a cut reply for a whole one. That write
 // is best effort: when the client has gone it fails, which is fine.
-func streamOpenAIToAnthropic(w http.ResponseWriter, upstream io.Reader, model string, toolNames map[string]string) error {
+func streamOpenAIToAnthropic(w http.ResponseWriter, upstream io.Reader, model string) error {
 	out := sseNewWriter(w)
 	in := sseNewReader(upstream)
 
-	const (
-		kindText = iota + 1
-		kindTool
-	)
 	var (
-		next       int             // next Anthropic block index
-		open       = -1            // open block index, or -1
-		openKind   int             // kindText or kindTool while a block is open
-		openArgs   bool            // the open tool block got a non-empty fragment
-		tools      = map[int]int{} // OpenAI tool-call key -> Anthropic block index
-		toolIDs    = map[int]string{}
-		finish     string
-		usage      openAIUsage
-		hadToolUse bool
+		textOpen bool // the text block (index 0) has started
+		finish   string
+		usage    openAIUsage
 	)
 
-	closeBlock := func() error {
-		if open < 0 {
-			return nil
-		}
-		if openKind == kindTool && !openArgs {
-			// Clients parse the concatenated fragments; give them {} rather than "".
-			if err := out.anthropic(map[string]any{
-				"type": "content_block_delta", "index": open,
-				"delta": map[string]any{"type": "input_json_delta", "partial_json": "{}"},
-			}); err != nil {
+	finishMessage := func() error {
+		if textOpen {
+			if err := out.anthropic(map[string]any{"type": "content_block_stop", "index": 0}); err != nil {
 				return err
 			}
 		}
-		err := out.anthropic(map[string]any{"type": "content_block_stop", "index": open})
-		open, openKind, openArgs = -1, 0, false
-		return err
-	}
-
-	finishMessage := func() error {
-		if err := closeBlock(); err != nil {
-			return err
-		}
 		if err := out.anthropic(map[string]any{
 			"type":  "message_delta",
-			"delta": map[string]any{"stop_reason": anthropicStopReason(finish, hadToolUse), "stop_sequence": nil},
+			"delta": map[string]any{"stop_reason": anthropicStopReason(finish), "stop_sequence": nil},
 			"usage": map[string]any{"input_tokens": usage.PromptTokens, "output_tokens": usage.CompletionTokens},
 		}); err != nil {
 			return err
@@ -266,63 +237,20 @@ func streamOpenAIToAnthropic(w http.ResponseWriter, upstream io.Reader, model st
 		ch := c.Choices[0]
 
 		if ch.Delta.Content != nil && *ch.Delta.Content != "" {
-			if openKind != kindText {
-				if err := closeBlock(); err != nil {
-					return err
-				}
+			if !textOpen {
 				if err := out.anthropic(map[string]any{
-					"type": "content_block_start", "index": next,
+					"type": "content_block_start", "index": 0,
 					"content_block": map[string]any{"type": "text", "text": ""},
 				}); err != nil {
 					return err
 				}
-				open, openKind = next, kindText
-				next++
+				textOpen = true
 			}
 			if err := out.anthropic(map[string]any{
-				"type": "content_block_delta", "index": open,
+				"type": "content_block_delta", "index": 0,
 				"delta": map[string]any{"type": "text_delta", "text": *ch.Delta.Content},
 			}); err != nil {
 				return err
-			}
-		}
-
-		for i, tc := range ch.Delta.ToolCalls {
-			key := i
-			if tc.Index != nil {
-				key = *tc.Index
-			}
-			block, seen := tools[key]
-			if !seen || (toolIDs[key] != "" && tc.ID != "" && toolIDs[key] != tc.ID) {
-				if err := closeBlock(); err != nil {
-					return err
-				}
-				id := tc.ID
-				if id == "" {
-					id = newID("toolu_")
-				}
-				if err := out.anthropic(map[string]any{
-					"type": "content_block_start", "index": next,
-					"content_block": map[string]any{"type": "tool_use", "id": id, "name": originalToolName(toolNames, tc.Function.Name), "input": map[string]any{}},
-				}); err != nil {
-					return err
-				}
-				block = next
-				tools[key], toolIDs[key] = next, tc.ID
-				open, openKind = next, kindTool
-				next++
-				hadToolUse = true
-			}
-			// Deltas may only go to the open block; a fragment for an
-			// already closed call (interleaved calls) is dropped.
-			if tc.Function.Arguments != "" && block == open && openKind == kindTool {
-				if err := out.anthropic(map[string]any{
-					"type": "content_block_delta", "index": open,
-					"delta": map[string]any{"type": "input_json_delta", "partial_json": tc.Function.Arguments},
-				}); err != nil {
-					return err
-				}
-				openArgs = true
 			}
 		}
 
@@ -343,13 +271,10 @@ func streamAnthropicToOpenAI(w http.ResponseWriter, upstream io.Reader, model st
 	in := sseNewReader(upstream)
 
 	var (
-		id        = newID("chatcmpl-") // replaced by message_start's id
-		created   = time.Now().Unix()
-		blockTool = map[int]int{} // Anthropic block index -> OpenAI tool index
-		nextTool  int
-		hasArgs   = map[int]bool{} // per OpenAI tool index
-		stop      string
-		usage     openAIUsage
+		id      = newID("chatcmpl-") // replaced by message_start's id
+		created = time.Now().Unix()
+		stop    string
+		usage   openAIUsage
 	)
 
 	chunk := func(delta openAIDelta, finish *string) error {
@@ -359,9 +284,6 @@ func streamAnthropicToOpenAI(w http.ResponseWriter, upstream io.Reader, model st
 		})
 	}
 	content := func(s string) error { return chunk(openAIDelta{Content: &s}, nil) }
-	toolCall := func(tc openAIToolCall) error {
-		return chunk(openAIDelta{ToolCalls: []openAIToolCall{tc}}, nil)
-	}
 
 	for {
 		data, err := in.next()
@@ -393,59 +315,17 @@ func streamAnthropicToOpenAI(w http.ResponseWriter, upstream io.Reader, model st
 			}
 
 		case "content_block_start":
-			cb := ev.ContentBlock
-			if cb == nil {
-				continue
-			}
-			switch cb.Type {
-			case "text":
-				if cb.Text != "" {
-					if err := content(cb.Text); err != nil {
-						return err
-					}
-				}
-			case "tool_use":
-				t := nextTool
-				nextTool++
-				blockTool[ev.Index] = t
-				if err := toolCall(openAIToolCall{
-					Index: &t, ID: cb.ID, Type: "function",
-					Function: openAIFunctionCall{Name: cb.Name, Arguments: ""},
-				}); err != nil {
+			if cb := ev.ContentBlock; cb != nil && cb.Type == "text" && cb.Text != "" {
+				if err := content(cb.Text); err != nil {
 					return err
 				}
 			}
 
 		case "content_block_delta":
-			d := ev.Delta
-			if d == nil {
-				continue
-			}
-			switch d.Type {
-			case "text_delta":
-				if d.Text != "" {
-					if err := content(d.Text); err != nil {
-						return err
-					}
-				}
-			case "input_json_delta":
-				t, ok := blockTool[ev.Index]
-				if !ok || d.PartialJSON == "" {
-					continue
-				}
-				if err := toolCall(openAIToolCall{Index: &t, Function: openAIFunctionCall{Arguments: d.PartialJSON}}); err != nil {
+			if d := ev.Delta; d != nil && d.Type == "text_delta" && d.Text != "" {
+				if err := content(d.Text); err != nil {
 					return err
 				}
-				hasArgs[t] = true
-			}
-
-		case "content_block_stop":
-			if t, ok := blockTool[ev.Index]; ok && !hasArgs[t] {
-				// Clients parse the concatenated arguments; give them {} rather than "".
-				if err := toolCall(openAIToolCall{Index: &t, Function: openAIFunctionCall{Arguments: "{}"}}); err != nil {
-					return err
-				}
-				hasArgs[t] = true
 			}
 
 		case "message_delta":

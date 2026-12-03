@@ -84,7 +84,7 @@ func sseJSON(t *testing.T, s string) map[string]any {
 func sseRunToAnthropic(t *testing.T, in io.Reader) ([]sseEvent, int, error) {
 	t.Helper()
 	w := &sseFlushCounter{ResponseRecorder: httptest.NewRecorder()}
-	err := streamOpenAIToAnthropic(w, in, "client-model", nil)
+	err := streamOpenAIToAnthropic(w, in, "client-model")
 	return sseParse(t, w.Body.String()), w.flushes, err
 }
 
@@ -97,8 +97,7 @@ func sseRunToOpenAI(t *testing.T, in io.Reader, includeUsage bool) ([]sseEvent, 
 
 // sseBlock is one Anthropic content block rebuilt from the events.
 type sseBlock struct {
-	Type, Text, ID, Name string
-	Input                any // the parsed concatenation of partial_json
+	Type, Text string
 }
 
 type sseMessage struct {
@@ -133,7 +132,6 @@ func sseCheckAnthropic(t *testing.T, evs []sseEvent) sseMessage {
 	}
 
 	var m sseMessage
-	var partial []string
 	open := -1
 	for _, ev := range evs[1 : len(evs)-2] {
 		idx := -1
@@ -150,33 +148,23 @@ func sseCheckAnthropic(t *testing.T, evs []sseEvent) sseMessage {
 			}
 			cb := ev.data["content_block"].(map[string]any)
 			b := sseBlock{Type: cb["type"].(string)}
-			switch b.Type {
-			case "text":
-				if text, ok := cb["text"]; !ok || text != "" {
-					t.Errorf("text block start must carry \"text\":\"\": %s", ev.raw)
-				}
-			case "tool_use":
-				b.ID, b.Name = cb["id"].(string), cb["name"].(string)
-				if in, ok := cb["input"].(map[string]any); !ok || len(in) != 0 {
-					t.Errorf("tool block start must carry \"input\":{}: %s", ev.raw)
-				}
+			if b.Type != "text" {
+				t.Fatalf("unexpected block %s", ev.raw)
+			}
+			if text, ok := cb["text"]; !ok || text != "" {
+				t.Errorf("text block start must carry \"text\":\"\": %s", ev.raw)
 			}
 			m.blocks = append(m.blocks, b)
-			partial = append(partial, "")
 			open = idx
 		case "content_block_delta":
 			if idx != open {
 				t.Fatalf("delta for block %d while %d is open", idx, open)
 			}
 			d := ev.data["delta"].(map[string]any)
-			switch d["type"] {
-			case "text_delta":
-				m.blocks[idx].Text += d["text"].(string)
-			case "input_json_delta":
-				partial[idx] += d["partial_json"].(string)
-			default:
+			if d["type"] != "text_delta" {
 				t.Fatalf("unexpected delta %s", ev.raw)
 			}
+			m.blocks[idx].Text += d["text"].(string)
 		case "content_block_stop":
 			if idx != open {
 				t.Fatalf("stop for block %d while %d is open", idx, open)
@@ -188,13 +176,6 @@ func sseCheckAnthropic(t *testing.T, evs []sseEvent) sseMessage {
 	}
 	if open != -1 {
 		t.Fatalf("block %d never stopped", open)
-	}
-	for i := range m.blocks {
-		if m.blocks[i].Type == "tool_use" {
-			if err := json.Unmarshal([]byte(partial[i]), &m.blocks[i].Input); err != nil {
-				t.Fatalf("block %d partial_json %q does not parse: %v", i, partial[i], err)
-			}
-		}
 	}
 
 	md, stop := evs[len(evs)-2], evs[len(evs)-1]
@@ -256,29 +237,22 @@ func TestStreamOpenAIToAnthropic(t *testing.T) {
 	tests := []struct {
 		name   string
 		in     string
-		blocks []sseBlock // ID "*" means a generated toolu_ id
+		blocks []sseBlock
 		stop   string
 		input  float64
 		output float64
 	}{
 		{
-			name: "text then two tool calls with fragmented arguments",
+			name: "role chunk then fragmented text",
 			in: sseData(
-				`{"choices":[{"index":0,"delta":{"role":"assistant","content":"Let me check."},"finish_reason":null}]}`,
-				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":""}}]},"finish_reason":null}]}`,
-				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]},"finish_reason":null}]}`,
-				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.go\"}"}}]},"finish_reason":null}]}`,
-				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"grep","arguments":"{\"q\""}}]},"finish_reason":null}]}`,
-				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":":\"x\",\"n\":2}"}}]},"finish_reason":null}]}`,
-				`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+				`{"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}`,
+				`{"choices":[{"index":0,"delta":{"content":"Let me "},"finish_reason":null}]}`,
+				`{"choices":[{"index":0,"delta":{"content":"check."},"finish_reason":null}]}`,
+				`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
 				`[DONE]`,
 			),
-			blocks: []sseBlock{
-				{Type: "text", Text: "Let me check."},
-				{Type: "tool_use", ID: "call_1", Name: "read", Input: map[string]any{"path": "a.go"}},
-				{Type: "tool_use", ID: "call_2", Name: "grep", Input: map[string]any{"q": "x", "n": 2.0}},
-			},
-			stop: "tool_use",
+			blocks: []sseBlock{{Type: "text", Text: "Let me check."}},
+			stop:   "end_turn",
 		},
 		{
 			name: "usage chunk after the finish chunk",
@@ -311,64 +285,15 @@ func TestStreamOpenAIToAnthropic(t *testing.T) {
 			stop:   "end_turn",
 		},
 		{
-			name: "tool calls without index fall back to the position",
+			name: "unrequested tool_calls deltas are ignored and an unknown finish is end_turn",
 			in: sseData(
-				`{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_a","type":"function","function":{"name":"a","arguments":"{\"x\":1}"}},{"id":"call_b","type":"function","function":{"name":"b","arguments":"{\"y\":2}"}}]},"finish_reason":"tool_calls"}]}`,
-				`[DONE]`,
-			),
-			blocks: []sseBlock{
-				{Type: "tool_use", ID: "call_a", Name: "a", Input: map[string]any{"x": 1.0}},
-				{Type: "tool_use", ID: "call_b", Name: "b", Input: map[string]any{"y": 2.0}},
-			},
-			stop: "tool_use",
-		},
-		{
-			name: "same index with a different id starts a new block",
-			in: sseData(
-				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"a","arguments":"{\"x\":1}"}}]},"finish_reason":null}]}`,
-				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_b","function":{"name":"b","arguments":"{\"y\":2}"}}]},"finish_reason":null}]}`,
+				`{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}`,
+				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":null}]}`,
 				`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
 				`[DONE]`,
 			),
-			blocks: []sseBlock{
-				{Type: "tool_use", ID: "call_a", Name: "a", Input: map[string]any{"x": 1.0}},
-				{Type: "tool_use", ID: "call_b", Name: "b", Input: map[string]any{"y": 2.0}},
-			},
-			stop: "tool_use",
-		},
-		{
-			name: "tool call with no arguments gets {}",
-			in: sseData(
-				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_n","function":{"name":"now","arguments":""}}]},"finish_reason":null}]}`,
-				`{"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"tool_calls"}]}`,
-				`[DONE]`,
-			),
-			blocks: []sseBlock{
-				{Type: "tool_use", ID: "call_n", Name: "now", Input: map[string]any{}},
-				{Type: "text", Text: "done"},
-			},
-			stop: "tool_use",
-		},
-		{
-			name: "id arriving on a later delta keeps one block",
-			in: sseData(
-				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{\"a\""}}]},"finish_reason":null}]}`,
-				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_late","function":{"name":"f","arguments":":1}"}}]},"finish_reason":null}]}`,
-				`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
-				`[DONE]`,
-			),
-			blocks: []sseBlock{{Type: "tool_use", ID: "*", Name: "f", Input: map[string]any{"a": 1.0}}},
-			stop:   "tool_use",
-		},
-		{
-			name: "finish stop after tool calls gives tool_use",
-			in: sseData(
-				`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_s","function":{"name":"s","arguments":"{}"}}]},"finish_reason":null}]}`,
-				`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
-				`[DONE]`,
-			),
-			blocks: []sseBlock{{Type: "tool_use", ID: "call_s", Name: "s", Input: map[string]any{}}},
-			stop:   "tool_use",
+			blocks: []sseBlock{{Type: "text", Text: "hi"}},
+			stop:   "end_turn",
 		},
 		{
 			name: "EOF without DONE after a finish is a clean end",
@@ -401,14 +326,6 @@ func TestStreamOpenAIToAnthropic(t *testing.T) {
 				t.Errorf("flushes = %d, want >= %d", flushes, len(evs))
 			}
 			m := sseCheckAnthropic(t, evs)
-			for i := range m.blocks {
-				if i < len(tc.blocks) && tc.blocks[i].ID == "*" {
-					if !strings.HasPrefix(m.blocks[i].ID, "toolu_") {
-						t.Errorf("block %d id %q, want a generated toolu_ id", i, m.blocks[i].ID)
-					}
-					m.blocks[i].ID = "*"
-				}
-			}
 			if !reflect.DeepEqual(m.blocks, tc.blocks) {
 				t.Errorf("blocks:\n got %+v\nwant %+v", m.blocks, tc.blocks)
 			}
@@ -419,23 +336,6 @@ func TestStreamOpenAIToAnthropic(t *testing.T) {
 				t.Errorf("usage = %v/%v, want %v/%v", m.input, m.output, tc.input, tc.output)
 			}
 		})
-	}
-}
-
-func TestStreamOpenAINoArgsDeltaBeforeStop(t *testing.T) {
-	in := sseData(
-		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_n","function":{"name":"now","arguments":""}}]},"finish_reason":"tool_calls"}]}`,
-		`[DONE]`,
-	)
-	evs, _, err := sseRunToAnthropic(t, strings.NewReader(in))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// message_start, block start, one "{}" delta, block stop, message_delta, message_stop.
-	got := evs[2].data
-	want := sseJSON(t, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}`)
-	if len(evs) != 6 || !reflect.DeepEqual(got, want) || evs[3].name != "content_block_stop" {
-		t.Errorf("unexpected events: %+v", evs)
 	}
 }
 
@@ -499,24 +399,6 @@ func TestStreamOpenAIMalformedChunk(t *testing.T) {
 	want := sseJSON(t, `{"type":"error","error":{"type":"api_error","message":"upstream sent a malformed stream event"}}`)
 	if len(evs) != 2 || evs[0].name != "message_start" || evs[1].name != "error" || !reflect.DeepEqual(evs[1].data, want) {
 		t.Errorf("unexpected events: %+v", evs)
-	}
-}
-
-func TestStreamOpenAIRestoresLongToolName(t *testing.T) {
-	long := "mcp__plugin_some-long-plugin-name_google-drive__get_shared_drive_metadata"
-	short := shortToolName(long)
-	in := sseData(
-		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"`+short+`","arguments":"{}"}}]},"finish_reason":null}]}`,
-		`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
-		`[DONE]`,
-	)
-	w := &sseFlushCounter{ResponseRecorder: httptest.NewRecorder()}
-	if err := streamOpenAIToAnthropic(w, strings.NewReader(in), "client-model", map[string]string{short: long}); err != nil {
-		t.Fatal(err)
-	}
-	msg := sseCheckAnthropic(t, sseParse(t, w.Body.String()))
-	if len(msg.blocks) != 1 || msg.blocks[0].Name != long {
-		t.Errorf("blocks = %+v", msg.blocks)
 	}
 }
 
@@ -599,7 +481,6 @@ func TestStreamAnthropicTextGolden(t *testing.T) {
 // sseOpenAIResult is an OpenAI stream rebuilt from its chunks.
 type sseOpenAIResult struct {
 	content  string
-	tools    map[int][3]string // tool index -> id, name, concatenated arguments
 	finishes []string
 	usage    map[string]any // the choices:[] usage chunk, nil if absent
 	done     bool
@@ -607,7 +488,7 @@ type sseOpenAIResult struct {
 
 func sseCollectOpenAI(t *testing.T, evs []sseEvent) sseOpenAIResult {
 	t.Helper()
-	r := sseOpenAIResult{tools: map[int][3]string{}}
+	var r sseOpenAIResult
 	for i, ev := range evs {
 		if ev.raw == "[DONE]" {
 			if i != len(evs)-1 {
@@ -632,20 +513,8 @@ func sseCollectOpenAI(t *testing.T, evs []sseEvent) sseOpenAIResult {
 		if s, ok := d["content"].(string); ok {
 			r.content += s
 		}
-		tcs, _ := d["tool_calls"].([]any)
-		for _, x := range tcs {
-			tc := x.(map[string]any)
-			idx := int(tc["index"].(float64))
-			cur := r.tools[idx]
-			if id, ok := tc["id"].(string); ok {
-				cur[0] = id
-			}
-			fn := tc["function"].(map[string]any)
-			if name, ok := fn["name"].(string); ok {
-				cur[1] = name
-			}
-			cur[2] += fn["arguments"].(string)
-			r.tools[idx] = cur
+		if _, ok := d["tool_calls"]; ok {
+			t.Errorf("chunk carries tool_calls: %s", ev.raw)
 		}
 	}
 	return r
@@ -657,44 +526,24 @@ func TestStreamAnthropicToOpenAI(t *testing.T) {
 		events       []string
 		includeUsage bool
 		content      string
-		tools        map[int][3]string
 		finish       string
 		usage        string // golden usage chunk usage, "" = no usage chunk
 	}{
 		{
-			name: "tool use with input_json_delta fragments",
+			name: "unrequested tool_use block is ignored and an unknown stop is stop",
 			events: []string{
 				sseMsgStart,
 				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
 				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Checking."}}`,
 				`{"type":"content_block_stop","index":0}`,
 				`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":{}}}`,
-				`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}}`,
-				`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}`,
-				`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"a.go\"}"}}`,
+				`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`,
 				`{"type":"content_block_stop","index":1}`,
-				`{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_2","name":"ls","input":{}}}`,
-				`{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{}"}}`,
-				`{"type":"content_block_stop","index":2}`,
 				`{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":9}}`,
 				sseMsgStop,
 			},
 			content: "Checking.",
-			tools:   map[int][3]string{0: {"toolu_1", "read", `{"path":"a.go"}`}, 1: {"toolu_2", "ls", `{}`}},
-			finish:  "tool_calls",
-		},
-		{
-			name: "tool with only an empty partial_json gets {}",
-			events: []string{
-				sseMsgStart,
-				`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_n","name":"now","input":{}}}`,
-				`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}`,
-				`{"type":"content_block_stop","index":0}`,
-				`{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":2}}`,
-				sseMsgStop,
-			},
-			tools:  map[int][3]string{0: {"toolu_n", "now", `{}`}},
-			finish: "tool_calls",
+			finish:  "stop",
 		},
 		{
 			name: "thinking block before the text is ignored",
@@ -711,7 +560,6 @@ func TestStreamAnthropicToOpenAI(t *testing.T) {
 				sseMsgStop,
 			},
 			content: "Answer",
-			tools:   map[int][3]string{},
 			finish:  "stop",
 		},
 		{
@@ -727,7 +575,6 @@ func TestStreamAnthropicToOpenAI(t *testing.T) {
 			},
 			includeUsage: true,
 			content:      "Hi",
-			tools:        map[int][3]string{},
 			finish:       "length",
 			usage:        `{"prompt_tokens":5,"completion_tokens":6,"total_tokens":11}`,
 		},
@@ -743,7 +590,6 @@ func TestStreamAnthropicToOpenAI(t *testing.T) {
 			},
 			includeUsage: true,
 			content:      "ok",
-			tools:        map[int][3]string{},
 			finish:       "stop",
 			usage:        `{"prompt_tokens":112,"completion_tokens":3,"total_tokens":115}`,
 		},
@@ -755,7 +601,6 @@ func TestStreamAnthropicToOpenAI(t *testing.T) {
 				sseMsgStop,
 			},
 			includeUsage: true,
-			tools:        map[int][3]string{},
 			finish:       "stop",
 			usage:        `{"prompt_tokens":27,"completion_tokens":3,"total_tokens":30}`,
 		},
@@ -770,7 +615,6 @@ func TestStreamAnthropicToOpenAI(t *testing.T) {
 				sseMsgStop,
 			},
 			content: "ok",
-			tools:   map[int][3]string{},
 			finish:  "stop",
 		},
 	}
@@ -790,9 +634,6 @@ func TestStreamAnthropicToOpenAI(t *testing.T) {
 			}
 			if r.content != tc.content {
 				t.Errorf("content = %q, want %q", r.content, tc.content)
-			}
-			if !reflect.DeepEqual(r.tools, tc.tools) {
-				t.Errorf("tools = %v, want %v", r.tools, tc.tools)
 			}
 			if len(r.finishes) != 1 || r.finishes[0] != tc.finish {
 				t.Errorf("finish chunks = %v, want exactly [%s]", r.finishes, tc.finish)

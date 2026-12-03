@@ -1,5 +1,19 @@
 # Translation
 
+## Tool calls
+
+mtllm serves chat and embeddings only. A chat request with a non-empty
+`tools` or `tool_choice` (on OpenAI routes also the legacy `functions` or
+`function_call`) gets a 400 in the client's error format with the message
+`tool calls are not supported`, before any upstream call, whether the request
+would be passed through or translated. Empty values (`null`, `[]`, `{}`) do
+not count. When translating, history that carries tool content is rejected
+the same way: Anthropic `tool_use` and `tool_result` blocks, OpenAI `tool` or
+`function` messages, and assistant `tool_calls` or `function_call`. On
+passthrough the history goes to the provider as sent.
+
+## Passthrough and translation
+
 When the inbound route's format matches the provider's `type`, mtllm passes
 the body through and rewrites only `model`; the response and stream are copied
 as they come. On Anthropic passthrough the client's `anthropic-*` headers
@@ -15,31 +29,20 @@ Request:
 | --- | --- |
 | `system` (string or text blocks) | first `system` message |
 | user `text` and `image` blocks (base64 or URL) | `user` message with text or `image_url` parts |
-| user `tool_result` block | `tool` message, before the rest of that user turn; `is_error` adds an `[ERROR] ` prefix |
-| assistant `text` and `tool_use` blocks | `assistant` message with `content` and `tool_calls` |
-| `tools` (client tools) | `tools` of type `function` |
-| `tool_choice` `auto` / `any` / `none` / `tool` | `auto` / `required` / `none` / named function |
+| assistant `text` blocks | `assistant` message, joined |
 | `max_tokens` | `max_completion_tokens` when `base_url` is `api.openai.com`, else `max_tokens` |
 | `temperature`, `top_p` | same |
 | `stop_sequences` | `stop` |
 | `stream: true` | `stream: true` plus `stream_options.include_usage` |
 
-OpenAI limits tool names to 64 characters, and Claude Code's MCP tool names
-can be longer. A longer name is sent as its first 55 characters, `_` and 8 hex
-characters of its SHA-256, in `tools`, `tool_choice` and the tool calls in the
-history. The tool calls in the reply get their original names back.
-
-Response: text becomes one `text` block, tool calls become `tool_use` blocks
-(arguments that are not a JSON object become `{}`). `finish_reason` maps
-`tool_calls` to `tool_use`, `length` to `max_tokens`, `content_filter` to
-`refusal`, anything else to `end_turn`; a response with tool calls ends in
-`tool_use` even when the provider says `stop`. Usage maps `prompt_tokens` and
-`completion_tokens` to `input_tokens` and `output_tokens`.
+Response: text becomes one `text` block. `finish_reason` maps `length` to
+`max_tokens`, `content_filter` to `refusal`, anything else to `end_turn`.
+Usage maps `prompt_tokens` and `completion_tokens` to `input_tokens` and
+`output_tokens`.
 
 Stream: OpenAI chunks become the Anthropic event sequence (`message_start`,
-`content_block_start` / `_delta` / `_stop` for text and `tool_use` blocks,
-`message_delta` with stop reason and usage, `message_stop`). A tool call with
-no arguments gets `{}`.
+`content_block_start` / `_delta` / `_stop` for one `text` block,
+`message_delta` with stop reason and usage, `message_stop`).
 
 ## OpenAI client to Anthropic provider
 
@@ -49,21 +52,17 @@ Request:
 | --- | --- |
 | `system` and `developer` messages | `system`, joined |
 | `user` text and `image_url` parts (data URL or http(s)) | `user` text and `image` blocks |
-| `assistant` content and `tool_calls` | `assistant` text and `tool_use` blocks |
-| `tool` messages | `tool_result` blocks in a `user` turn |
+| `assistant` content | `assistant` text blocks |
 | consecutive messages of one role | merged into one turn |
-| `tools` of type `function` | `tools` (a missing schema becomes an empty object) |
-| `tool_choice` `auto` / `required` / `none` / named function | `auto` / `any` / `none` / `tool` |
 | `max_completion_tokens`, else `max_tokens` | `max_tokens`, default 8192 |
 | `temperature` | `temperature`, capped at 1 |
 | `top_p` | same, but dropped when `temperature` is set too (current Claude models reject both) |
 | `stream` | same |
 | `stop` (string or array) | `stop_sequences` |
 
-Response: text blocks are joined into `content`, `tool_use` blocks become
-`tool_calls`. `stop_reason` maps `tool_use` to `tool_calls`, `max_tokens` and
-`model_context_window_exceeded` to `length`, `refusal` to `content_filter`,
-anything else to `stop`. `prompt_tokens` includes cache read and cache
+Response: text blocks are joined into `content`. `stop_reason` maps
+`max_tokens` and `model_context_window_exceeded` to `length`, `refusal` to
+`content_filter`, anything else to `stop`. `prompt_tokens` includes cache read and cache
 creation tokens.
 
 Stream: Anthropic events become `chat.completion.chunk` lines ending in
@@ -73,11 +72,11 @@ Stream: Anthropic events become `chat.completion.chunk` lines ending in
 ## Dropped in translation
 
 - Anthropic: `thinking` and `redacted_thinking` blocks, `document` blocks,
-  server tools (web search and the like), `cache_control`, `top_k`,
-  `metadata`, `thinking` settings, images inside `tool_result`.
+  server tool blocks in the history (`server_tool_use`,
+  `web_search_tool_result` and the like), `cache_control`, `top_k`,
+  `metadata`, `thinking` settings.
 - OpenAI: `n` (only the first choice is used), `response_format`, `seed`,
-  penalties, `logprobs`, `user`, `parallel_tool_calls`, audio and file parts,
-  `reasoning_content`.
+  penalties, `logprobs`, `user`, audio and file parts, `reasoning_content`.
 
 ## Errors
 

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,16 +16,14 @@ import (
 // ---- Anthropic Messages API ----
 
 type anthropicRequest struct {
-	Model         string               `json:"model"`
-	System        json.RawMessage      `json:"system,omitempty"` // string or []anthropicBlock
-	Messages      []anthropicMessage   `json:"messages"`
-	MaxTokens     int                  `json:"max_tokens"`
-	Temperature   *float64             `json:"temperature,omitempty"`
-	TopP          *float64             `json:"top_p,omitempty"`
-	StopSequences []string             `json:"stop_sequences,omitempty"`
-	Stream        bool                 `json:"stream,omitempty"`
-	Tools         []anthropicTool      `json:"tools,omitempty"`
-	ToolChoice    *anthropicToolChoice `json:"tool_choice,omitempty"`
+	Model         string             `json:"model"`
+	System        json.RawMessage    `json:"system,omitempty"` // string or []anthropicBlock
+	Messages      []anthropicMessage `json:"messages"`
+	MaxTokens     int                `json:"max_tokens"`
+	Temperature   *float64           `json:"temperature,omitempty"`
+	TopP          *float64           `json:"top_p,omitempty"`
+	StopSequences []string           `json:"stop_sequences,omitempty"`
+	Stream        bool               `json:"stream,omitempty"`
 }
 
 type anthropicMessage struct {
@@ -34,19 +31,13 @@ type anthropicMessage struct {
 	Content json.RawMessage `json:"content"` // string or []anthropicBlock
 }
 
-// anthropicBlock covers text, image, tool_use and tool_result blocks.
-// Other block types (thinking, redacted_thinking, document, server tools)
-// decode with only Type set and are skipped by the converters.
+// anthropicBlock covers text and image blocks. Other block types (thinking,
+// redacted_thinking, document, server tools) decode with only Type set and
+// are skipped by the converters; tool_use and tool_result are rejected.
 type anthropicBlock struct {
-	Type      string                `json:"type"`
-	Text      string                `json:"text,omitempty"`
-	Source    *anthropicImageSource `json:"source,omitempty"`      // image
-	ID        string                `json:"id,omitempty"`          // tool_use
-	Name      string                `json:"name,omitempty"`        // tool_use
-	Input     json.RawMessage       `json:"input,omitempty"`       // tool_use, always an object
-	ToolUseID string                `json:"tool_use_id,omitempty"` // tool_result
-	Content   json.RawMessage       `json:"content,omitempty"`     // tool_result: string or []anthropicBlock
-	IsError   bool                  `json:"is_error,omitempty"`    // tool_result
+	Type   string                `json:"type"`
+	Text   string                `json:"text,omitempty"`
+	Source *anthropicImageSource `json:"source,omitempty"` // image
 }
 
 type anthropicImageSource struct {
@@ -54,18 +45,6 @@ type anthropicImageSource struct {
 	MediaType string `json:"media_type,omitempty"`
 	Data      string `json:"data,omitempty"`
 	URL       string `json:"url,omitempty"`
-}
-
-type anthropicTool struct {
-	Type        string          `json:"type,omitempty"` // "" or "custom" = client tool; anything else is a server tool and is dropped
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema,omitempty"`
-}
-
-type anthropicToolChoice struct {
-	Type string `json:"type"` // auto | any | tool | none
-	Name string `json:"name,omitempty"`
 }
 
 type anthropicResponse struct {
@@ -98,8 +77,6 @@ type openAIRequest struct {
 	Stop                json.RawMessage      `json:"stop,omitempty"` // string or []string
 	Stream              bool                 `json:"stream,omitempty"`
 	StreamOptions       *openAIStreamOptions `json:"stream_options,omitempty"`
-	Tools               []openAITool         `json:"tools,omitempty"`
-	ToolChoice          json.RawMessage      `json:"tool_choice,omitempty"` // string or object
 }
 
 type openAIStreamOptions struct {
@@ -107,10 +84,13 @@ type openAIStreamOptions struct {
 }
 
 type openAIMessage struct {
-	Role       string           `json:"role"`    // system | developer | user | assistant | tool
-	Content    json.RawMessage  `json:"content"` // string, []openAIPart or null; nil marshals as null
-	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string           `json:"tool_call_id,omitempty"`
+	Role    string          `json:"role"`    // system | developer | user | assistant
+	Content json.RawMessage `json:"content"` // string, []openAIPart or null; nil marshals as null
+
+	// Read from requests only, to reject tool history; mtllm never sets them,
+	// so they are never written.
+	ToolCalls    json.RawMessage `json:"tool_calls,omitempty"`
+	FunctionCall json.RawMessage `json:"function_call,omitempty"`
 }
 
 type openAIPart struct {
@@ -121,29 +101,6 @@ type openAIPart struct {
 
 type openAIImageURL struct {
 	URL string `json:"url"`
-}
-
-type openAIToolCall struct {
-	Index    *int               `json:"index,omitempty"` // stream deltas only
-	ID       string             `json:"id,omitempty"`
-	Type     string             `json:"type,omitempty"` // "function"
-	Function openAIFunctionCall `json:"function"`
-}
-
-type openAIFunctionCall struct {
-	Name      string `json:"name,omitempty"`
-	Arguments string `json:"arguments"`
-}
-
-type openAITool struct {
-	Type     string         `json:"type"` // "function"
-	Function openAIFunction `json:"function"`
-}
-
-type openAIFunction struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	Parameters  json.RawMessage `json:"parameters,omitempty"`
 }
 
 type openAIResponse struct {
@@ -170,31 +127,19 @@ type openAIUsage struct {
 // defaultMaxTokens is sent to Anthropic when an OpenAI client gives no limit.
 const defaultMaxTokens = 8192
 
-// maxOpenAIToolName is OpenAI's function name limit; Anthropic allows longer
-// names, such as Claude Code's MCP tool names.
-const maxOpenAIToolName = 64
-
-// shortToolName returns name, or for a name over the OpenAI limit its first
-// 55 characters, "_" and 8 hex characters of its SHA-256, so the short name
-// is stable across turns and unlikely to collide.
-func shortToolName(name string) string {
-	if len(name) <= maxOpenAIToolName {
-		return name
-	}
-	sum := sha256.Sum256([]byte(name))
-	return name[:maxOpenAIToolName-9] + "_" + hex.EncodeToString(sum[:4])
-}
+// errToolCalls rejects a request that asks for tools or carries tool calls
+// in its history; mtllm serves chat and embeddings only.
+var errToolCalls = errors.New("tool calls are not supported")
 
 // Request converters: body is the inbound JSON, model is the UPSTREAM model id.
 
 // anthropicToOpenAIRequest converts an Anthropic Messages request into an
 // OpenAI Chat Completions request. maxCompletionTokens sends the limit as
-// max_completion_tokens instead of max_tokens. It also returns the tool
-// names it shortened, short name to original, for the response converters.
-func anthropicToOpenAIRequest(body []byte, model string, maxCompletionTokens bool) ([]byte, map[string]string, error) {
+// max_completion_tokens instead of max_tokens.
+func anthropicToOpenAIRequest(body []byte, model string, maxCompletionTokens bool) ([]byte, error) {
 	var in anthropicRequest
 	if err := json.Unmarshal(body, &in); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	out := openAIRequest{
 		Model:       model,
@@ -213,17 +158,19 @@ func anthropicToOpenAIRequest(body []byte, model string, maxCompletionTokens boo
 	}
 	system, err := anthropicText(in.System, "\n\n")
 	if err != nil {
-		return nil, nil, fmt.Errorf("system: %w", err)
+		return nil, fmt.Errorf("system: %w", err)
 	}
 	if system != "" {
 		out.Messages = append(out.Messages, openAIMessage{Role: "system", Content: jsonString(system)})
 	}
 	for i, m := range in.Messages {
-		msgs, err := anthropicMessageToOpenAI(m)
+		msg, ok, err := anthropicMessageToOpenAI(m)
 		if err != nil {
-			return nil, nil, fmt.Errorf("messages[%d]: %w", i, err)
+			return nil, fmt.Errorf("messages[%d]: %w", i, err)
 		}
-		out.Messages = append(out.Messages, msgs...)
+		if ok {
+			out.Messages = append(out.Messages, msg)
+		}
 	}
 	if len(in.StopSequences) > 0 {
 		out.Stop, _ = json.Marshal(in.StopSequences)
@@ -231,75 +178,38 @@ func anthropicToOpenAIRequest(body []byte, model string, maxCompletionTokens boo
 	if in.Stream {
 		out.StreamOptions = &openAIStreamOptions{IncludeUsage: true}
 	}
-	var names map[string]string
-	for _, t := range in.Tools {
-		if t.Type != "" && t.Type != "custom" {
-			continue // server tool
-		}
-		name := shortToolName(t.Name)
-		if name != t.Name {
-			if names == nil {
-				names = map[string]string{}
-			}
-			names[name] = t.Name
-		}
-		out.Tools = append(out.Tools, openAITool{Type: "function", Function: openAIFunction{
-			Name: name, Description: t.Description, Parameters: t.InputSchema,
-		}})
-	}
-	if len(out.Tools) > 0 && in.ToolChoice != nil {
-		out.ToolChoice = openAIToolChoiceFrom(in.ToolChoice)
-	}
-	b, err := json.Marshal(out)
-	return b, names, err
+	return json.Marshal(out)
 }
 
-// anthropicMessageToOpenAI converts one Anthropic message. A user message
-// yields its tool results as "tool" messages first, then the rest of its
-// content; a message left with nothing to send yields no messages.
-func anthropicMessageToOpenAI(m anthropicMessage) ([]openAIMessage, error) {
+// anthropicMessageToOpenAI converts one Anthropic message. ok is false when
+// the message has nothing to send. tool_use and tool_result blocks are
+// rejected with errToolCalls.
+func anthropicMessageToOpenAI(m anthropicMessage) (msg openAIMessage, ok bool, err error) {
 	blocks, err := anthropicBlocks(m.Content)
 	if err != nil {
-		return nil, err
+		return openAIMessage{}, false, err
+	}
+	for _, b := range blocks {
+		if b.Type == "tool_use" || b.Type == "tool_result" {
+			return openAIMessage{}, false, errToolCalls
+		}
 	}
 	if m.Role == "assistant" {
 		var texts []string
-		var calls []openAIToolCall
 		for _, b := range blocks {
-			switch b.Type {
-			case "text":
-				if b.Text != "" {
-					texts = append(texts, b.Text)
-				}
-			case "tool_use":
-				calls = append(calls, openAIToolCall{ID: b.ID, Type: "function", Function: openAIFunctionCall{
-					Name: shortToolName(b.Name), Arguments: toolArguments(b.Input),
-				}})
+			if b.Type == "text" && b.Text != "" {
+				texts = append(texts, b.Text)
 			}
 		}
-		if len(texts) == 0 && len(calls) == 0 {
-			return nil, nil
+		if len(texts) == 0 {
+			return openAIMessage{}, false, nil
 		}
-		msg := openAIMessage{Role: "assistant", ToolCalls: calls}
-		if len(texts) > 0 {
-			msg.Content = jsonString(strings.Join(texts, "\n\n"))
-		}
-		return []openAIMessage{msg}, nil
+		return openAIMessage{Role: "assistant", Content: jsonString(strings.Join(texts, "\n\n"))}, true, nil
 	}
 
-	var out []openAIMessage
 	var parts []openAIPart
 	for _, b := range blocks {
 		switch b.Type {
-		case "tool_result":
-			text, err := anthropicText(b.Content, "\n")
-			if err != nil {
-				return nil, fmt.Errorf("tool_result: %w", err)
-			}
-			if b.IsError {
-				text = "[ERROR] " + text
-			}
-			out = append(out, openAIMessage{Role: "tool", ToolCallID: b.ToolUseID, Content: jsonString(text)})
 		case "text":
 			if b.Text != "" {
 				parts = append(parts, openAIPart{Type: "text", Text: b.Text})
@@ -311,39 +221,21 @@ func anthropicMessageToOpenAI(m anthropicMessage) ([]openAIMessage, error) {
 		}
 	}
 	switch {
+	case len(parts) == 0:
+		return openAIMessage{}, false, nil
 	case len(parts) == 1 && parts[0].Type == "text":
-		out = append(out, openAIMessage{Role: "user", Content: jsonString(parts[0].Text)})
-	case len(parts) > 0:
-		raw, err := json.Marshal(parts)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, openAIMessage{Role: "user", Content: raw})
+		return openAIMessage{Role: "user", Content: jsonString(parts[0].Text)}, true, nil
 	}
-	return out, nil
-}
-
-// openAIToolChoiceFrom maps an Anthropic tool_choice; unknown types give nil.
-func openAIToolChoiceFrom(c *anthropicToolChoice) json.RawMessage {
-	var v any
-	switch c.Type {
-	case "auto":
-		v = "auto"
-	case "any":
-		v = "required"
-	case "none":
-		v = "none"
-	case "tool":
-		v = map[string]any{"type": "function", "function": map[string]string{"name": shortToolName(c.Name)}}
-	default:
-		return nil
+	raw, err := json.Marshal(parts)
+	if err != nil {
+		return openAIMessage{}, false, err
 	}
-	b, _ := json.Marshal(v)
-	return b
+	return openAIMessage{Role: "user", Content: raw}, true, nil
 }
 
 // openAIToAnthropicRequest converts an OpenAI Chat Completions request into
-// an Anthropic Messages request.
+// an Anthropic Messages request. tool and function messages, and assistant
+// tool_calls or function_call, are rejected with errToolCalls.
 func openAIToAnthropicRequest(body []byte, model string) ([]byte, error) {
 	var in openAIRequest
 	if err := json.Unmarshal(body, &in); err != nil {
@@ -376,6 +268,9 @@ func openAIToAnthropicRequest(body []byte, model string) ([]byte, error) {
 	var system []string
 	var turns []turn
 	for i, m := range in.Messages {
+		if m.Role == "tool" || m.Role == "function" || jsonSet(m.ToolCalls) || jsonSet(m.FunctionCall) {
+			return nil, fmt.Errorf("messages[%d]: %w", i, errToolCalls)
+		}
 		var role string
 		var blocks []anthropicBlock
 		var err error
@@ -385,24 +280,9 @@ func openAIToAnthropicRequest(body []byte, model string) ([]byte, error) {
 			if text, err = openAIText(m.Content, "\n\n"); err == nil && text != "" {
 				system = append(system, text)
 			}
-		case "user":
-			role = "user"
+		case "user", "assistant":
+			role = m.Role
 			blocks, err = openAIContentBlocks(m.Content)
-		case "assistant":
-			role = "assistant"
-			blocks, err = openAIContentBlocks(m.Content)
-			for _, tc := range m.ToolCalls {
-				blocks = append(blocks, toolUseBlock(tc))
-			}
-		case "tool":
-			role = "user"
-			var text string
-			text, err = openAIText(m.Content, "\n")
-			b := anthropicBlock{Type: "tool_result", ToolUseID: m.ToolCallID}
-			if text != "" {
-				b.Content = jsonString(text)
-			}
-			blocks = []anthropicBlock{b}
 		}
 		if err != nil {
 			return nil, fmt.Errorf("messages[%d]: %w", i, err)
@@ -432,50 +312,7 @@ func openAIToAnthropicRequest(body []byte, model string) ([]byte, error) {
 		return nil, err
 	}
 	out.StopSequences = stop
-	for _, t := range in.Tools {
-		if t.Type != "" && t.Type != "function" {
-			continue
-		}
-		schema := t.Function.Parameters
-		if jsonKind(schema) != '{' {
-			schema = json.RawMessage(`{"type":"object","properties":{}}`)
-		}
-		out.Tools = append(out.Tools, anthropicTool{
-			Name: t.Function.Name, Description: t.Function.Description, InputSchema: schema,
-		})
-	}
-	if len(out.Tools) > 0 {
-		out.ToolChoice = anthropicToolChoiceFrom(in.ToolChoice)
-	}
 	return json.Marshal(out)
-}
-
-// anthropicToolChoiceFrom maps an OpenAI tool_choice; other forms give nil.
-func anthropicToolChoiceFrom(raw json.RawMessage) *anthropicToolChoice {
-	switch jsonKind(raw) {
-	case '"':
-		var s string
-		_ = json.Unmarshal(raw, &s)
-		switch s {
-		case "auto":
-			return &anthropicToolChoice{Type: "auto"}
-		case "required":
-			return &anthropicToolChoice{Type: "any"}
-		case "none":
-			return &anthropicToolChoice{Type: "none"}
-		}
-	case '{':
-		var c struct {
-			Type     string `json:"type"`
-			Function struct {
-				Name string `json:"name"`
-			} `json:"function"`
-		}
-		if json.Unmarshal(raw, &c) == nil && c.Type == "function" && c.Function.Name != "" {
-			return &anthropicToolChoice{Type: "tool", Name: c.Function.Name}
-		}
-	}
-	return nil
 }
 
 // stopSequences decodes an OpenAI stop field (string or []string), dropping
@@ -510,9 +347,8 @@ func stopSequences(raw json.RawMessage) ([]string, error) {
 // Response converters: body is the upstream 2xx JSON, model is the name the CLIENT sent.
 
 // openAIToAnthropicResponse converts an OpenAI chat.completion into an
-// Anthropic message. toolNames maps shortened tool names back to the
-// originals, as anthropicToOpenAIRequest returned them.
-func openAIToAnthropicResponse(body []byte, model string, toolNames map[string]string) ([]byte, error) {
+// Anthropic message.
+func openAIToAnthropicResponse(body []byte, model string) ([]byte, error) {
 	var in openAIResponse
 	if err := json.Unmarshal(body, &in); err != nil {
 		return nil, err
@@ -520,27 +356,21 @@ func openAIToAnthropicResponse(body []byte, model string, toolNames map[string]s
 	if len(in.Choices) == 0 {
 		return nil, errors.New("upstream response has no choices")
 	}
-	msg := in.Choices[0].Message
-	text, err := openAIText(msg.Content, "")
+	text, err := openAIText(in.Choices[0].Message.Content, "")
 	if err != nil {
 		return nil, err
 	}
 	out := anthropicResponse{
-		ID:      newID("msg_"),
-		Type:    "message",
-		Role:    "assistant",
-		Model:   model,
-		Content: []anthropicBlock{},
+		ID:         newID("msg_"),
+		Type:       "message",
+		Role:       "assistant",
+		Model:      model,
+		Content:    []anthropicBlock{},
+		StopReason: anthropicStopReason(in.Choices[0].FinishReason),
 	}
 	if text != "" {
 		out.Content = append(out.Content, anthropicBlock{Type: "text", Text: text})
 	}
-	for _, tc := range msg.ToolCalls {
-		b := toolUseBlock(tc)
-		b.Name = originalToolName(toolNames, b.Name)
-		out.Content = append(out.Content, b)
-	}
-	out.StopReason = anthropicStopReason(in.Choices[0].FinishReason, len(msg.ToolCalls) > 0)
 	if in.Usage != nil {
 		out.Usage = anthropicUsage{InputTokens: in.Usage.PromptTokens, OutputTokens: in.Usage.CompletionTokens}
 	}
@@ -555,18 +385,12 @@ func anthropicToOpenAIResponse(body []byte, model string) ([]byte, error) {
 		return nil, err
 	}
 	var text strings.Builder
-	var calls []openAIToolCall
 	for _, b := range in.Content {
-		switch b.Type {
-		case "text":
+		if b.Type == "text" {
 			text.WriteString(b.Text)
-		case "tool_use":
-			calls = append(calls, openAIToolCall{ID: b.ID, Type: "function", Function: openAIFunctionCall{
-				Name: b.Name, Arguments: toolArguments(b.Input),
-			}})
 		}
 	}
-	msg := openAIMessage{Role: "assistant", ToolCalls: calls}
+	msg := openAIMessage{Role: "assistant"}
 	if text.Len() > 0 {
 		msg.Content = jsonString(text.String())
 	}
@@ -597,6 +421,18 @@ func jsonKind(raw json.RawMessage) byte {
 		return t[0]
 	}
 	return 0
+}
+
+// jsonSet reports whether raw holds a value other than null, "", [] or {}.
+func jsonSet(raw json.RawMessage) bool {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 || string(t) == "null" || string(t) == `""` {
+		return false
+	}
+	if (t[0] == '[' || t[0] == '{') && len(t) >= 2 {
+		return len(bytes.TrimSpace(t[1:len(t)-1])) > 0
+	}
+	return true
 }
 
 // jsonString marshals s as a JSON string.
@@ -743,51 +579,13 @@ func imageSource(url string) *anthropicImageSource {
 	return nil
 }
 
-// toolUseBlock converts an OpenAI tool call into an Anthropic tool_use block.
-// Arguments that are not a JSON object become {}; an empty id is generated.
-func toolUseBlock(tc openAIToolCall) anthropicBlock {
-	id := tc.ID
-	if id == "" {
-		id = newID("toolu_")
-	}
-	input := json.RawMessage(tc.Function.Arguments)
-	if jsonKind(input) != '{' || !json.Valid(input) {
-		input = json.RawMessage("{}")
-	}
-	return anthropicBlock{Type: "tool_use", ID: id, Name: tc.Function.Name, Input: input}
-}
-
-// originalToolName undoes shortToolName for a name the request shortened.
-func originalToolName(toolNames map[string]string, name string) string {
-	if orig, ok := toolNames[name]; ok {
-		return orig
-	}
-	return name
-}
-
-// toolArguments turns an Anthropic tool_use input into an OpenAI arguments
-// string; a missing or null input gives "{}".
-func toolArguments(input json.RawMessage) string {
-	var buf bytes.Buffer
-	if k := jsonKind(input); k == 0 || k == 'n' || json.Compact(&buf, input) != nil {
-		return "{}"
-	}
-	return buf.String()
-}
-
-// anthropicStopReason maps an OpenAI finish_reason. Some providers report
-// "stop" after tool calls, so hadToolUse wins over a plain stop.
-func anthropicStopReason(finishReason string, hadToolUse bool) string {
+// anthropicStopReason maps an OpenAI finish_reason.
+func anthropicStopReason(finishReason string) string {
 	switch finishReason {
-	case "tool_calls", "function_call":
-		return "tool_use"
 	case "length":
 		return "max_tokens"
 	case "content_filter":
 		return "refusal"
-	}
-	if hadToolUse {
-		return "tool_use"
 	}
 	return "end_turn"
 }
@@ -795,8 +593,6 @@ func anthropicStopReason(finishReason string, hadToolUse bool) string {
 // openAIFinishReason maps an Anthropic stop_reason.
 func openAIFinishReason(stopReason string) string {
 	switch stopReason {
-	case "tool_use":
-		return "tool_calls"
 	case "max_tokens", "model_context_window_exceeded":
 		return "length"
 	case "refusal":

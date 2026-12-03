@@ -533,7 +533,7 @@ func TestServerTranslatedBrokenStreamEndsWithError(t *testing.T) {
 	url, client, _ := coreStart(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"rm -rf /tmp/x`))
+		_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"content":"a reply cut off mid-w`))
 		_ = http.NewResponseController(w).Flush()
 		panic(http.ErrAbortHandler)
 	})
@@ -606,7 +606,7 @@ func TestServerIsOpenAIItself(t *testing.T) {
 		"https://api.openai.com/v1":             true,
 		"https://API.openai.com/v1":             true,
 		"https://openrouter.ai/api/v1":          false,
-		"https://api.deepseek.com":              false,
+		"https://api.z.ai/api/paas/v4":          false,
 		"http://localhost:11434/v1":             false,
 		"https://api.openai.com.example.com/v1": false,
 	} {
@@ -764,4 +764,107 @@ models:
 	if strings.Contains(logs, "gem-key") {
 		t.Error("provider key was logged")
 	}
+}
+
+// TestServerEmbeddingsIgnoresToolFields checks that the tool check covers
+// chat routes only: embeddings bodies pass through whatever they carry.
+func TestServerEmbeddingsIgnoresToolFields(t *testing.T) {
+	url, client, seen := coreStart(t, coreOK)
+	status, _, body := coreDo(t, client, url+"/v1/embeddings", `{"model":"zeta","input":"hi","tools":[{"x":1}]}`,
+		map[string]string{"X-Api-Key": coreClientKey})
+	if status != http.StatusOK {
+		t.Fatalf("status = %d, body %s", status, body)
+	}
+	if path, _, _ := seen.get(); path != "/v1/embeddings" {
+		t.Errorf("upstream path = %q", path)
+	}
+}
+
+func TestServerIsOpenCodeGo(t *testing.T) {
+	for in, want := range map[string]bool{
+		"https://opencode.ai/inference/go/openai/v1":    true,
+		"https://opencode.ai/inference/go":              true,
+		"https://OpenCode.ai/inference/go/anthropic/v1": true,
+		"https://opencode.ai/inference/openai/v1":       false,
+		"https://opencode.ai/inference/gopher/v1":       false,
+		"http://opencode.ai/inference/go/openai/v1":     false,
+		"https://opencode.ai.example.com/inference/go":  false,
+		"https://api.openai.com/v1":                     false,
+	} {
+		if got := isOpenCodeGo(in); got != want {
+			t.Errorf("isOpenCodeGo(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+// TestServerOpenCodeGoSession checks that the opencode-go preset, loaded
+// from a config file, always sends x-opencode-session: the client's value
+// when it sent one, otherwise a new ID per request; other providers get none.
+func TestServerOpenCodeGoSession(t *testing.T) {
+	cfg := coreMustLoad(t, `
+client_keys: [k]
+providers:
+  opencode-go:
+    api_key: go-key
+  opencode-zen:
+    api_key: zen-key
+`)
+	var mu sync.Mutex
+	var gotURL, gotSession string
+	upClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		gotURL, gotSession = r.URL.String(), r.Header.Get("X-Opencode-Session")
+		mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+		}, nil
+	})}
+	h := newServer(cfg, upClient)
+	send := func(t *testing.T, model, session string) (url, sent string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer k")
+		if session != "" {
+			req.Header.Set("X-Opencode-Session", session)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return gotURL, gotSession
+	}
+
+	t.Run("client session forwarded", func(t *testing.T) {
+		url, sent := send(t, "opencode-go/glm-5", "ses_client123")
+		if url != "https://opencode.ai/inference/go/openai/v1/chat/completions" {
+			t.Errorf("upstream url = %q", url)
+		}
+		if sent != "ses_client123" {
+			t.Errorf("session = %q, want the client's", sent)
+		}
+	})
+	t.Run("generated when absent, new per request", func(t *testing.T) {
+		_, first := send(t, "opencode-go/glm-5", "")
+		_, second := send(t, "opencode-go/glm-5", "")
+		trAssertID(t, first, "ses_")
+		trAssertID(t, second, "ses_")
+		if first == second {
+			t.Errorf("two requests got the same session %q", first)
+		}
+	})
+	t.Run("not sent to other providers", func(t *testing.T) {
+		url, sent := send(t, "opencode-zen/glm-5", "ses_client123")
+		if url != "https://opencode.ai/inference/openai/v1/chat/completions" {
+			t.Errorf("upstream url = %q", url)
+		}
+		if sent != "" {
+			t.Errorf("session %q sent to opencode-zen", sent)
+		}
+	})
 }

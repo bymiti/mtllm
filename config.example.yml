@@ -12,12 +12,13 @@ providers:
     api_key: ${OPENROUTER_API_KEY}
   anthropic:
     api_key: ${ANTHROPIC_API_KEY}
-  groq:
-    api_key: ${GROQ_API_KEY}
-  deepseek:
-    api_key: ${DEEPSEEK_API_KEY}
   gemini:
     api_key: ${GEMINI_API_KEY}
+  opencode-zen:
+    api_key: ${OPENCODE_API_KEY}
+  # The GLM Coding Plan key; the general API (zai) takes a different key.
+  zai-coding:
+    api_key: ${ZAI_CODING_API_KEY}
   # A custom provider sets type and base_url (base_url includes /v1).
   local:
     type: openai
@@ -25,8 +26,8 @@ providers:
 
 # Aliases: the name a client sends -> provider/model.
 models:
-  claude-sonnet-4-5: openrouter/anthropic/claude-sonnet-4.5
-  claude-haiku-4-5: groq/llama-3.3-70b-versatile
+  sonnet: openrouter/anthropic/claude-sonnet-4.5
+  glm: zai-coding/glm-5.4
   fast: gemini/gemini-2.5-flash
   # For POST /v1/embeddings; embeddings need an openai-type provider.
   embedding: gemini/gemini-embedding-001

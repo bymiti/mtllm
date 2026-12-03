@@ -9,9 +9,10 @@ Anthropic Messages API (`/v1/messages`), and routes each request to an
 OpenAI-compatible or Anthropic provider named in one `config.yml`. It also
 passes OpenAI Embeddings (`/v1/embeddings`) through to OpenAI-compatible
 providers. When the client's format and the provider's differ, it translates
-requests, responses and streams, tool use included; when they match, it passes
-the body through with only the model rewritten. It is one static binary with
-no database, UI, retries or fallbacks.
+requests, responses and streams; when they match, it passes the body through
+with only the model rewritten. It serves chat and embeddings only: a request
+that asks for tools gets a 400 `tool calls are not supported`. It is one
+static binary with no database, UI, retries or fallbacks.
 
 ## Quick start
 
@@ -53,22 +54,6 @@ curl -s localhost:8080/v1/chat/completions \
   -H "Authorization: Bearer $MTLLM_CLIENT_KEY" -H 'Content-Type: application/json' \
   -d '{"model":"sonnet","messages":[{"role":"user","content":"Hi"}]}'
 ```
-
-## Claude Code
-
-Point Claude Code at mtllm and pick an alias (or a `provider/model`):
-
-```sh
-export ANTHROPIC_BASE_URL=https://mtllm.example.com
-export ANTHROPIC_AUTH_TOKEN="$MTLLM_CLIENT_KEY"
-export ANTHROPIC_MODEL=sonnet
-export ANTHROPIC_DEFAULT_HAIKU_MODEL=sonnet
-claude
-```
-
-Naming aliases after Claude model ids (as in
-[config.example.yml](config.example.yml)) also works without setting the
-model variables.
 
 ## Docs
 

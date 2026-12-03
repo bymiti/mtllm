@@ -60,11 +60,23 @@ func TestConfigPresetWithoutValue(t *testing.T) {
 	cfg := coreMustLoad(t, `
 client_keys: [k]
 providers:
-  groq:
+  gemini:
+  opencode-zen:
+  opencode-go:
+  zai:
+  zai-coding:
 `)
-	g := cfg.Providers["groq"]
-	if g == nil || g.Type != formatOpenAI || g.BaseURL != "https://api.groq.com/openai/v1" {
-		t.Fatalf("groq = %+v", g)
+	for name, want := range map[string]string{
+		"gemini":       "https://generativelanguage.googleapis.com/v1beta/openai",
+		"opencode-zen": "https://opencode.ai/inference/openai/v1",
+		"opencode-go":  "https://opencode.ai/inference/go/openai/v1",
+		"zai":          "https://api.z.ai/api/paas/v4",
+		"zai-coding":   "https://api.z.ai/api/coding/paas/v4",
+	} {
+		p := cfg.Providers[name]
+		if p == nil || p.Type != formatOpenAI || p.BaseURL != want {
+			t.Errorf("%s = %+v, want openai at %s", name, p, want)
+		}
 	}
 }
 
@@ -126,16 +138,16 @@ providers:
 		{"empty client_keys", `
 client_keys: []
 providers:
-  groq:
+  zai:
 `, "client_keys"},
 		{"missing client_keys", `
 providers:
-  groq:
+  zai:
 `, "client_keys"},
 		{"empty client key", `
 client_keys: [""]
 providers:
-  groq:
+  zai:
 `, "client_keys[0] is empty"},
 		{"no providers", `
 client_keys: [k]
@@ -143,21 +155,21 @@ client_keys: [k]
 		{"alias to unknown provider", `
 client_keys: [k]
 providers:
-  groq:
+  zai:
 models:
   fast: nope/model
 `, "models.fast"},
 		{"alias without model", `
 client_keys: [k]
 providers:
-  groq:
+  zai:
 models:
-  fast: groq/
+  fast: zai/
 `, "models.fast"},
 		{"unknown key", `
 client_keys: [k]
 providers:
-  groq:
+  zai:
     api_kee: x
 `, "api_kee"},
 		{"empty file", ``, "empty"},
@@ -194,7 +206,7 @@ func TestConfigEnvUnsetNamesVariable(t *testing.T) {
 	_, err := coreLoad(t, `
 client_keys: ["${MTLLM_TEST_SET}", "${MTLLM_TEST_EMPTY}"]
 providers:
-  groq:
+  zai:
     api_key: ${MTLLM_TEST_UNSET_VAR}
 `)
 	if err == nil {
@@ -216,7 +228,7 @@ func TestConfigResolve(t *testing.T) {
 client_keys: [k]
 providers:
   openrouter:
-  groq:
+  zai:
 models:
   sonnet: openrouter/anthropic/claude-sonnet-4.5
 `)
@@ -225,11 +237,11 @@ models:
 		ok                    bool
 	}{
 		{"sonnet", "openrouter", "anthropic/claude-sonnet-4.5", true},
-		{"groq/llama-3.3-70b-versatile", "groq", "llama-3.3-70b-versatile", true},
+		{"zai/glm-4.6", "zai", "glm-4.6", true},
 		{"openrouter/meta/llama/x", "openrouter", "meta/llama/x", true},
 		{"nope/model", "", "", false},
 		{"noslash", "", "", false},
-		{"groq/", "", "", false},
+		{"zai/", "", "", false},
 	}
 	for _, tt := range tests {
 		name, p, upstream, err := cfg.resolve(tt.model)

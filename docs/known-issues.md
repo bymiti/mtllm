@@ -1,5 +1,10 @@
 # Known issues
 
+- **No tool calls.** mtllm serves chat and embeddings only. A chat request
+  that asks for tools, or whose history carries tool calls when translated,
+  gets a 400 `tool calls are not supported`; see
+  [translation.md](translation.md#tool-calls). Agent clients that always send
+  tools, such as Claude Code, cannot use mtllm.
 - **No token counting.** `POST /v1/messages/count_tokens` is not served and
   returns 404, even when the provider is Anthropic.
 - **Extended thinking is lost across formats.** Thinking blocks and
@@ -8,10 +13,6 @@
 - **Prompt caching is lost across formats.** `cache_control` is dropped when
   an Anthropic client talks to an OpenAI provider; providers that cache on
   their own still do.
-- **Interleaved streamed tool calls.** When an OpenAI provider streams
-  argument fragments for an earlier tool call after a later one has started,
-  those late fragments are dropped. Providers that stream calls one after
-  another are not affected.
 - **Usage in Anthropic streams arrives at the end.** Translated streams send
   zero usage in `message_start` and the real counts in `message_delta`.
 - **Embeddings are passthrough only.** There is no translation and no
