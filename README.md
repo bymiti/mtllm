@@ -1,112 +1,80 @@
-# Claude Central Gateway
+# mtllm
 
-> ## ⚠️ Project Abandoned
->
-> **This project is no longer maintained.**
->
-> When this was started, lightweight Anthropic-to-OpenAI proxies were scarce. That's no longer true — the AI/LLM gateway ecosystem has matured rapidly and there are now many production-grade alternatives that do everything this project does and far more (routing, fallbacks, rate limiting, observability, caching, GUIs, multi-tenancy, etc.).
->
-> Please use one of the well-maintained gateways listed below instead. They are faster, more feature-complete, and actively developed.
+The name reads as "empty LLM": `mt` is the author's initials, and it also
+sounds like "empty".
 
-## Recommended Alternatives
+mtllm is a tiny LLM proxy in Go, a much lighter take on LiteLLM. It serves
+both the OpenAI Chat Completions API (`/v1/chat/completions`) and the
+Anthropic Messages API (`/v1/messages`), and routes each request to an
+OpenAI-compatible or Anthropic provider named in one `config.yml`. When the
+client's format and the provider's differ, it translates requests, responses
+and streams, tool use included; when they match, it passes the body through
+with only the model rewritten. It is one static binary with no database, UI,
+retries or fallbacks.
 
-Browse the full ecosystem on GitHub:
-- [`ai-gateway` topic](https://github.com/topics/ai-gateway)
-- [`llm-gateway` topic](https://github.com/topics/llm-gateway)
+## Quick start
 
-Popular choices:
+Write a `config.yml` (full reference in [docs/configuration.md](docs/configuration.md)):
 
-| Gateway | Language | Highlights |
-|---------|----------|-----------|
-| [LiteLLM](https://github.com/BerriAI/litellm) | Python | 100+ providers, proxy server, cost tracking, virtual keys, GUI |
-| [Bifrost](https://github.com/maximhq/bifrost) | Go | Fastest open-source LLM gateway, low-latency, multi-provider |
-| [New API](https://github.com/QuantumNous/new-api) | Go | Next-gen gateway with rich UI, billing, key management (fork of One API) |
-| [One API](https://github.com/songquanpeng/one-api) | Go | Multi-provider gateway with token/quota management |
-| [Portkey Gateway](https://github.com/Portkey-AI/gateway) | TypeScript | Unified API, fallbacks, load balancing, guardrails |
-| [OpenRouter](https://openrouter.ai) | Hosted | Managed gateway with 300+ models, no self-host needed |
-| [Claude Code Router](https://github.com/musistudio/claude-code-router) | Node.js | Local single-machine proxy specifically for Claude Code |
+```yaml
+client_keys:
+  - ${MTLLM_CLIENT_KEY}
 
-### Quick recommendations
+providers:
+  openrouter:
+    api_key: ${OPENROUTER_API_KEY}
 
-- **Single machine / personal use** → [Claude Code Router](https://github.com/musistudio/claude-code-router)
-- **Self-hosted with full features (GUI, billing, keys)** → [New API](https://github.com/QuantumNous/new-api) or [LiteLLM](https://github.com/BerriAI/litellm)
-- **Performance-critical / high throughput** → [Bifrost](https://github.com/maximhq/bifrost)
-- **Zero ops / hosted** → [OpenRouter](https://openrouter.ai) or [Portkey](https://portkey.ai)
-
-## Where to Find Cheap LLM Providers?
-
-Check out [penny-pincher-provider](https://github.com/tiennm99/penny-pincher-provider) for a list of affordable OpenAI-compatible providers.
-
----
-
-## Legacy Documentation
-
-The rest of this README is kept for historical reference only. The project is no longer updated and the code is provided as-is.
-
-<details>
-<summary>Expand legacy docs</summary>
-
-A lightweight proxy that translated Claude API requests to OpenAI's API, enabling cost optimization through cheaper third-party providers. Deployable on Vercel, Cloudflare Workers, or any Hono-compatible platform.
-
-### Features
-- Full tool use/tool result support with proper round-trip handling
-- Streaming responses with Anthropic SSE format
-- Image content (base64 and URLs)
-- System message arrays
-- Timing-safe authentication (x-api-key header)
-- Stop sequences and stop reason mapping
-- Token usage tracking
-
-### Environment Variables
-
-| Variable | Required | Description | Example |
-|----------|----------|-------------|---------|
-| `GATEWAY_TOKEN` | Yes | Shared token for authentication via `x-api-key` header | `my-secret-token-123` |
-| `OPENAI_API_KEY` | Yes | OpenAI API key (with usage credits) | `sk-proj-...` |
-| `MODEL_MAP` | No | Model name mappings (comma-separated, format: `claude-model:openai-model`) | `claude-sonnet-4-20250514:gpt-4o,claude-opus:gpt-4-turbo` |
-
-### Deploy to Vercel
-
-```bash
-git clone https://github.com/tiennm99/claude-central-gateway
-cd claude-central-gateway
-npm install
-vercel
+models:
+  sonnet: openrouter/anthropic/claude-sonnet-4.5
 ```
 
-### Deploy to Cloudflare Workers
+Run it with Docker:
 
-```bash
-git clone https://github.com/tiennm99/claude-central-gateway
-cd claude-central-gateway
-npm install
-npm run deploy:cf
+```sh
+docker build -t mtllm .
+docker run --rm -p 8080:8080 \
+  -v "$PWD/config.yml:/app/config.yml:ro" \
+  -e MTLLM_CLIENT_KEY -e OPENROUTER_API_KEY \
+  mtllm
 ```
 
-### Configure Claude Code
+Or with Go (1.27 or newer):
 
-```bash
-export ANTHROPIC_BASE_URL=https://your-gateway.vercel.app
-export ANTHROPIC_AUTH_TOKEN=my-secret-token
+```sh
+go run . -config config.yml
+```
+
+Check it:
+
+```sh
+curl -s localhost:8080/health
+curl -s localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer $MTLLM_CLIENT_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"sonnet","messages":[{"role":"user","content":"Hi"}]}'
+```
+
+## Claude Code
+
+Point Claude Code at mtllm and pick an alias (or a `provider/model`):
+
+```sh
+export ANTHROPIC_BASE_URL=https://mtllm.example.com
+export ANTHROPIC_AUTH_TOKEN="$MTLLM_CLIENT_KEY"
+export ANTHROPIC_MODEL=sonnet
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=sonnet
 claude
 ```
 
-### Project Structure
-```
-src/
-├── index.js                  # Hono app entry point
-├── auth-middleware.js        # x-api-key validation with timing-safe comparison
-├── openai-client.js          # Cached OpenAI client, model mapping
-├── transform-request.js      # Anthropic → OpenAI transformation
-├── transform-response.js     # OpenAI → Anthropic SSE streaming
-└── routes/
-    └── messages.js           # POST /v1/messages handler
-```
+Naming aliases after Claude model ids (as in
+[config.example.yml](config.example.yml)) also works without setting the
+model variables.
 
-### Documentation
-- [API Reference](./docs/api-reference.md)
-- [System Architecture](./docs/system-architecture.md)
-- [Code Standards](./docs/code-standards.md)
-- [Project Overview & PDR](./docs/project-overview-pdr.md)
+## Docs
 
-</details>
+- [Configuration](docs/configuration.md): `config.yml`, presets, aliases, auth
+- [Translation](docs/translation.md): what maps between OpenAI and Anthropic
+- [Known issues](docs/known-issues.md)
+
+## License
+
+[Apache-2.0](LICENSE)

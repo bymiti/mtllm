@@ -1,0 +1,606 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const coreClientKey = "client-key"
+
+// coreConfig points provider "oa" (openai) and "an" (anthropic) at baseURL.
+func coreConfig(baseURL string) *config {
+	return &config{
+		Listen:     defaultListen,
+		ClientKeys: []string{coreClientKey},
+		Providers: map[string]*provider{
+			"oa": {Type: formatOpenAI, BaseURL: baseURL, APIKey: "oa-key"},
+			"an": {Type: formatAnthropic, BaseURL: baseURL, APIKey: "an-key"},
+		},
+		Models: map[string]string{"zeta": "oa/m", "alpha": "an/m"},
+	}
+}
+
+// coreSeen records the last request a mock upstream received.
+type coreSeen struct {
+	mu     sync.Mutex
+	path   string
+	header http.Header
+	body   []byte
+}
+
+func (s *coreSeen) get() (string, http.Header, []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.path, s.header, s.body
+}
+
+// coreStart runs a mock upstream with handler and mtllm in front of it, and
+// returns mtllm's URL, a client for it and what the upstream received.
+func coreStart(t *testing.T, handler http.HandlerFunc) (string, *http.Client, *coreSeen) {
+	t.Helper()
+	seen := &coreSeen{}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seen.mu.Lock()
+		seen.path, seen.header, seen.body = r.URL.Path, r.Header.Clone(), body
+		seen.mu.Unlock()
+		handler(w, r)
+	}))
+	t.Cleanup(up.Close)
+	upClient := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(upClient.CloseIdleConnections)
+	px := httptest.NewServer(newServer(coreConfig(up.URL+"/v1"), upClient))
+	t.Cleanup(px.Close)
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+	return px.URL, client, seen
+}
+
+// coreDo sends a POST to mtllm and returns the status, headers and body.
+func coreDo(t *testing.T, client *http.Client, url, body string, header map[string]string) (int, http.Header, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, resp.Header, out
+}
+
+// coreErrorType returns the error type of an error body and checks that its
+// shape matches the inbound format.
+func coreErrorType(t *testing.T, in apiFormat, body []byte) string {
+	t.Helper()
+	var e struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &e); err != nil {
+		t.Fatalf("error body %q: %v", body, err)
+	}
+	if in == formatAnthropic && e.Type != "error" {
+		t.Errorf("anthropic error shape: type = %q in %s", e.Type, body)
+	}
+	if in == formatOpenAI && e.Type != "" {
+		t.Errorf("openai error shape has top-level type: %s", body)
+	}
+	return e.Error.Type
+}
+
+func coreJSONEqual(t *testing.T, got, want []byte) {
+	t.Helper()
+	var g, w any
+	if err := json.Unmarshal(got, &g); err != nil {
+		t.Fatalf("got %q: %v", got, err)
+	}
+	if err := json.Unmarshal(want, &w); err != nil {
+		t.Fatalf("want %q: %v", want, err)
+	}
+	if !reflect.DeepEqual(g, w) {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+func coreOK(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"ok":true}`))
+}
+
+func TestServerAuth(t *testing.T) {
+	url, client, _ := coreStart(t, coreOK)
+	routes := []struct {
+		in   apiFormat
+		path string
+		body string
+	}{
+		{formatOpenAI, "/v1/chat/completions", `{"model":"oa/m","messages":[]}`},
+		{formatAnthropic, "/v1/messages", `{"model":"an/m","messages":[],"max_tokens":1}`},
+	}
+	cases := []struct {
+		name   string
+		header map[string]string
+		ok     bool
+	}{
+		{"bearer", map[string]string{"Authorization": "Bearer " + coreClientKey}, true},
+		{"lowercase bearer", map[string]string{"Authorization": "bearer " + coreClientKey}, true},
+		{"x-api-key", map[string]string{"X-Api-Key": coreClientKey}, true},
+		{"bad bearer good x-api-key", map[string]string{"Authorization": "Bearer wrong", "X-Api-Key": coreClientKey}, true},
+		{"good bearer bad x-api-key", map[string]string{"Authorization": "Bearer " + coreClientKey, "X-Api-Key": "wrong"}, true},
+		{"wrong key", map[string]string{"Authorization": "Bearer wrong", "X-Api-Key": "wrong"}, false},
+		{"key without bearer", map[string]string{"Authorization": coreClientKey}, false},
+		{"missing", nil, false},
+	}
+	for _, rt := range routes {
+		for _, c := range cases {
+			t.Run(string(rt.in)+"/"+c.name, func(t *testing.T) {
+				status, _, body := coreDo(t, client, url+rt.path, rt.body, c.header)
+				if c.ok {
+					if status != http.StatusOK {
+						t.Fatalf("status = %d, body %s", status, body)
+					}
+					return
+				}
+				if status != http.StatusUnauthorized {
+					t.Fatalf("status = %d, want 401", status)
+				}
+				if typ := coreErrorType(t, rt.in, body); typ != "authentication_error" {
+					t.Errorf("error type = %q", typ)
+				}
+			})
+		}
+	}
+}
+
+func TestServerHealthNeedsNoAuth(t *testing.T) {
+	h := newServer(coreConfig("http://unused"), http.DefaultClient)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	coreJSONEqual(t, rec.Body.Bytes(), []byte(`{"status":"ok"}`))
+}
+
+func TestServerModels(t *testing.T) {
+	cfg := coreConfig("http://unused")
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+coreClientKey)
+
+	rec := httptest.NewRecorder()
+	newServer(cfg, http.DefaultClient).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	coreJSONEqual(t, rec.Body.Bytes(), []byte(`{"object":"list","data":[
+		{"id":"alpha","object":"model","created":0,"owned_by":"mtllm"},
+		{"id":"zeta","object":"model","created":0,"owned_by":"mtllm"}]}`))
+
+	cfg.Models = nil
+	rec = httptest.NewRecorder()
+	newServer(cfg, http.DefaultClient).ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `"data":[]`) {
+		t.Errorf("empty list body = %s", rec.Body)
+	}
+
+	rec = httptest.NewRecorder()
+	newServer(cfg, http.DefaultClient).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no key: status = %d", rec.Code)
+	}
+	if typ := coreErrorType(t, formatOpenAI, rec.Body.Bytes()); typ != "authentication_error" {
+		t.Errorf("error type = %q", typ)
+	}
+}
+
+func TestServerSetModelKeepsUnknownFields(t *testing.T) {
+	in := `{"model":"alias","max_tokens":10,"thinking":{"type":"enabled","budget_tokens":1024},
+		"messages":[{"role":"user","content":[{"type":"text","text":"a < b & c","cache_control":{"type":"ephemeral"}}]}]}`
+	got, err := setModel([]byte(in), "real-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Replace(in, `"alias"`, `"real-model"`, 1)
+	coreJSONEqual(t, got, []byte(want))
+	if !strings.Contains(string(got), "a < b & c") {
+		t.Errorf("text was escaped: %s", got)
+	}
+	if _, err := setModel([]byte(`[1]`), "m"); err == nil {
+		t.Error("non-object body: want error")
+	}
+}
+
+func TestServerBadRequests(t *testing.T) {
+	url, client, _ := coreStart(t, coreOK)
+	auth := map[string]string{"X-Api-Key": coreClientKey}
+	for _, rt := range []struct {
+		in   apiFormat
+		path string
+	}{{formatOpenAI, "/v1/chat/completions"}, {formatAnthropic, "/v1/messages"}} {
+		for _, c := range []struct {
+			name, body, typ string
+			status          int
+		}{
+			{"bad json", `{"model":`, "invalid_request_error", 400},
+			{"no model", `{"messages":[]}`, "invalid_request_error", 400},
+			{"unknown model", `{"model":"nope/m"}`, "not_found_error", 404},
+			{"unknown alias", `{"model":"nope"}`, "not_found_error", 404},
+		} {
+			t.Run(string(rt.in)+"/"+c.name, func(t *testing.T) {
+				status, _, body := coreDo(t, client, url+rt.path, c.body, auth)
+				if status != c.status {
+					t.Fatalf("status = %d, want %d, body %s", status, c.status, body)
+				}
+				if typ := coreErrorType(t, rt.in, body); typ != c.typ {
+					t.Errorf("error type = %q, want %q", typ, c.typ)
+				}
+			})
+		}
+	}
+}
+
+func TestServerUpstreamErrorPassthrough(t *testing.T) {
+	const upBody = `{"error":{"message":"bad thing","type":"invalid_request_error","extra":1}}`
+	url, client, _ := coreStart(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "7")
+		w.Header().Set("X-Upstream-Secret", "nope")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(upBody))
+	})
+	status, header, body := coreDo(t, client, url+"/v1/chat/completions",
+		`{"model":"zeta","messages":[{"role":"user","content":"hi"}]}`,
+		map[string]string{"X-Api-Key": coreClientKey})
+	if status != http.StatusTooManyRequests || string(body) != upBody {
+		t.Fatalf("got %d %s", status, body)
+	}
+	if header.Get("Retry-After") != "7" {
+		t.Errorf("Retry-After = %q", header.Get("Retry-After"))
+	}
+	if header.Get("X-Upstream-Secret") != "" {
+		t.Error("unlisted upstream header was copied")
+	}
+}
+
+func TestServerUpstreamErrorTranslated(t *testing.T) {
+	url, client, _ := coreStart(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`))
+	})
+	status, header, body := coreDo(t, client, url+"/v1/chat/completions",
+		`{"model":"an/m","messages":[{"role":"user","content":"hi"}]}`,
+		map[string]string{"X-Api-Key": coreClientKey})
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, body %s", status, body)
+	}
+	if typ := coreErrorType(t, formatOpenAI, body); typ != "rate_limit_error" {
+		t.Errorf("error type = %q", typ)
+	}
+	if !strings.Contains(string(body), "upstream: slow down") {
+		t.Errorf("body = %s", body)
+	}
+	if header.Get("Retry-After") != "7" {
+		t.Errorf("Retry-After = %q", header.Get("Retry-After"))
+	}
+}
+
+func TestServerUpstreamUnreachable(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+	upClient := &http.Client{Transport: &http.Transport{}}
+	defer upClient.CloseIdleConnections()
+	h := newServer(coreConfig(deadURL+"/v1"), upClient)
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"an/m","messages":[],"max_tokens":1}`))
+	req.Header.Set("X-Api-Key", coreClientKey)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if typ := coreErrorType(t, formatAnthropic, rec.Body.Bytes()); typ != "api_error" {
+		t.Errorf("error type = %q", typ)
+	}
+}
+
+func TestServerUpstreamHeaders(t *testing.T) {
+	url, client, seen := coreStart(t, coreOK)
+	clientHeaders := map[string]string{
+		"Authorization":   "Bearer " + coreClientKey,
+		"X-Api-Key":       coreClientKey,
+		"Accept-Encoding": "br",
+		"Anthropic-Beta":  "some-beta",
+		"X-Other":         "x",
+	}
+	checkNoClientAuth := func(t *testing.T, h http.Header) {
+		t.Helper()
+		if strings.Contains(h.Get("Authorization"), coreClientKey) || h.Get("X-Api-Key") == coreClientKey {
+			t.Error("client key forwarded upstream")
+		}
+		if h.Get("Accept-Encoding") == "br" {
+			t.Error("client Accept-Encoding forwarded")
+		}
+		if h.Get("X-Other") != "" {
+			t.Error("unrelated client header forwarded")
+		}
+	}
+
+	t.Run("openai passthrough", func(t *testing.T) {
+		status, _, body := coreDo(t, client, url+"/v1/chat/completions?beta=true", `{"model":"zeta","messages":[]}`, clientHeaders)
+		if status != http.StatusOK {
+			t.Fatalf("status = %d, body %s", status, body)
+		}
+		path, h, upBody := seen.get()
+		if path != "/v1/chat/completions" {
+			t.Errorf("path = %q", path)
+		}
+		if h.Get("Authorization") != "Bearer oa-key" || h.Get("X-Api-Key") != "" {
+			t.Errorf("auth headers: Authorization set=%v, X-Api-Key set=%v", h.Get("Authorization") != "", h.Get("X-Api-Key") != "")
+		}
+		if h.Get("Anthropic-Beta") != "" || h.Get("Anthropic-Version") != "" {
+			t.Error("anthropic headers sent to an openai provider")
+		}
+		checkNoClientAuth(t, h)
+		coreJSONEqual(t, upBody, []byte(`{"model":"m","messages":[]}`))
+	})
+
+	t.Run("anthropic passthrough", func(t *testing.T) {
+		hdr := map[string]string{"Anthropic-Version": "2099-01-01"}
+		for k, v := range clientHeaders {
+			hdr[k] = v
+		}
+		status, _, body := coreDo(t, client, url+"/v1/messages?beta=true", `{"model":"alpha","messages":[],"max_tokens":1}`, hdr)
+		if status != http.StatusOK {
+			t.Fatalf("status = %d, body %s", status, body)
+		}
+		path, h, _ := seen.get()
+		if path != "/v1/messages" {
+			t.Errorf("path = %q", path)
+		}
+		if h.Get("X-Api-Key") != "an-key" || h.Get("Authorization") != "" {
+			t.Error("wrong auth headers for anthropic provider")
+		}
+		if h.Get("Anthropic-Beta") != "some-beta" || h.Get("Anthropic-Version") != "2099-01-01" {
+			t.Errorf("anthropic-* not forwarded: beta=%q version=%q", h.Get("Anthropic-Beta"), h.Get("Anthropic-Version"))
+		}
+		checkNoClientAuth(t, h)
+	})
+
+	t.Run("anthropic default version", func(t *testing.T) {
+		coreDo(t, client, url+"/v1/messages", `{"model":"an/m","messages":[],"max_tokens":1}`,
+			map[string]string{"X-Api-Key": coreClientKey})
+		_, h, _ := seen.get()
+		if h.Get("Anthropic-Version") != anthropicVersion {
+			t.Errorf("anthropic-version = %q", h.Get("Anthropic-Version"))
+		}
+	})
+
+	t.Run("translated to anthropic drops client anthropic headers", func(t *testing.T) {
+		coreDo(t, client, url+"/v1/chat/completions", `{"model":"an/m","messages":[{"role":"user","content":"hi"}]}`, clientHeaders)
+		path, h, _ := seen.get()
+		if path != "/v1/messages" {
+			t.Errorf("path = %q", path)
+		}
+		if h.Get("Anthropic-Beta") != "" {
+			t.Error("client anthropic-beta forwarded on a translated request")
+		}
+		if h.Get("Anthropic-Version") != anthropicVersion || h.Get("X-Api-Key") != "an-key" {
+			t.Error("missing anthropic-version or provider key")
+		}
+		checkNoClientAuth(t, h)
+	})
+}
+
+func TestServerClientCancelStream(t *testing.T) {
+	release := make(chan struct{})
+	upstreamCanceled := make(chan struct{})
+	url, client, _ := coreStart(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"first\":true}\n\n"))
+		_ = http.NewResponseController(w).Flush()
+		select {
+		case <-r.Context().Done():
+			close(upstreamCanceled)
+		case <-release:
+		}
+	})
+	// Registered after coreStart, so it runs before the servers close.
+	t.Cleanup(func() { close(release) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url+"/v1/chat/completions",
+		strings.NewReader(`{"model":"oa/m","stream":true,"messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+coreClientKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	if err != nil || !strings.Contains(line, "first") {
+		t.Fatalf("first line %q, err %v", line, err)
+	}
+	if resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Errorf("content-type = %q", resp.Header.Get("Content-Type"))
+	}
+	cancel()
+	select {
+	case <-upstreamCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream request was not canceled with the client")
+	}
+	// The server Close in cleanup waits for the handler to return; goleak in
+	// TestMain then checks that nothing is left running.
+}
+
+func TestServerUpstreamRedirectNotFollowed(t *testing.T) {
+	gotKey := make(chan string, 1)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey <- r.Header.Get("X-Api-Key")
+		coreOK(w, r)
+	}))
+	t.Cleanup(other.Close)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(up.Close)
+	upClient := newUpstreamClient()
+	upClient.Transport = &http.Transport{}
+	t.Cleanup(upClient.CloseIdleConnections)
+	px := httptest.NewServer(newServer(coreConfig(up.URL+"/v1"), upClient))
+	t.Cleanup(px.Close)
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+
+	for _, c := range []struct {
+		in         apiFormat
+		path, body string
+	}{
+		{formatAnthropic, "/v1/messages", `{"model":"an/m","messages":[],"max_tokens":1}`},
+		{formatOpenAI, "/v1/chat/completions", `{"model":"an/m","messages":[]}`},
+	} {
+		status, _, body := coreDo(t, client, px.URL+c.path, c.body, map[string]string{"X-Api-Key": coreClientKey})
+		if status != http.StatusBadGateway || !strings.Contains(string(body), "redirected") {
+			t.Errorf("%s: status %d, body %s", c.path, status, body)
+		}
+		coreErrorType(t, c.in, body)
+	}
+	select {
+	case k := <-gotKey:
+		t.Errorf("redirect was followed; provider key sent to another host: %v", k != "")
+	default:
+	}
+}
+
+func TestServerPassthroughBrokenStreamAborts(t *testing.T) {
+	url, client, _ := coreStart(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"partial\":"))
+		_ = http.NewResponseController(w).Flush()
+		panic(http.ErrAbortHandler)
+	})
+	req, err := http.NewRequest(http.MethodPost, url+"/v1/chat/completions",
+		strings.NewReader(`{"model":"oa/m","stream":true,"messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+coreClientKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if _, err := io.ReadAll(resp.Body); err == nil {
+		t.Error("a broken passthrough stream must reach the client as a read error, not a clean end")
+	}
+}
+
+func TestServerTranslatedBrokenStreamEndsWithError(t *testing.T) {
+	url, client, _ := coreStart(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"rm -rf /tmp/x`))
+		_ = http.NewResponseController(w).Flush()
+		panic(http.ErrAbortHandler)
+	})
+	status, _, body := coreDo(t, client, url+"/v1/messages",
+		`{"model":"oa/m","stream":true,"max_tokens":1,"messages":[{"role":"user","content":"q"}]}`,
+		map[string]string{"X-Api-Key": coreClientKey})
+	if status != http.StatusOK {
+		t.Fatalf("status %d", status)
+	}
+	if !strings.Contains(string(body), "event: error") || strings.Contains(string(body), "message_stop") {
+		t.Errorf("a broken translated stream must end with an error event and no message_stop:\n%s", body)
+	}
+}
+
+func TestServerUnknownRouteLogged(t *testing.T) {
+	var buf strings.Builder
+	var mu sync.Mutex
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(lockedWriter{&mu, &buf}, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	h := newServer(coreConfig("http://127.0.0.1:1/v1"), &http.Client{})
+	for _, c := range []struct {
+		method, path string
+		in           apiFormat
+	}{
+		{http.MethodPost, "/v1/messages/count_tokens", formatAnthropic},
+		{http.MethodGet, "/v1/messages", formatAnthropic},
+		{http.MethodGet, "/.env", formatOpenAI},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(c.method, c.path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s %s: status %d", c.method, c.path, rec.Code)
+		}
+		if typ := coreErrorType(t, c.in, rec.Body.Bytes()); typ != "not_found_error" {
+			t.Errorf("%s %s: error type %q", c.method, c.path, typ)
+		}
+		mu.Lock()
+		logged := strings.Contains(buf.String(), "path="+c.path+" status=404")
+		mu.Unlock()
+		if !logged {
+			t.Errorf("%s %s: no log line", c.method, c.path)
+		}
+	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func TestServerIsOpenAIItself(t *testing.T) {
+	for in, want := range map[string]bool{
+		"https://api.openai.com/v1":             true,
+		"https://API.openai.com/v1":             true,
+		"https://openrouter.ai/api/v1":          false,
+		"https://api.deepseek.com":              false,
+		"http://localhost:11434/v1":             false,
+		"https://api.openai.com.example.com/v1": false,
+	} {
+		if got := isOpenAIItself(in); got != want {
+			t.Errorf("isOpenAIItself(%q) = %v, want %v", in, got, want)
+		}
+	}
+}

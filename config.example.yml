@@ -1,0 +1,30 @@
+# mtllm config. Secrets come from the environment as ${VAR}.
+listen: ":8080"
+
+# Keys clients send as "Authorization: Bearer <key>" or "x-api-key: <key>".
+# At least one is required.
+client_keys:
+  - ${MTLLM_CLIENT_KEY}
+
+providers:
+  # Preset names fill in type and base_url.
+  openrouter:
+    api_key: ${OPENROUTER_API_KEY}
+  anthropic:
+    api_key: ${ANTHROPIC_API_KEY}
+  groq:
+    api_key: ${GROQ_API_KEY}
+  deepseek:
+    api_key: ${DEEPSEEK_API_KEY}
+  gemini:
+    api_key: ${GEMINI_API_KEY}
+  # A custom provider sets type and base_url (base_url includes /v1).
+  local:
+    type: openai
+    base_url: http://ollama:11434/v1
+
+# Aliases: the name a client sends -> provider/model.
+models:
+  claude-sonnet-4-5: openrouter/anthropic/claude-sonnet-4.5
+  claude-haiku-4-5: groq/llama-3.3-70b-versatile
+  fast: gemini/gemini-2.5-flash

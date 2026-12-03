@@ -1,6 +1,9 @@
-node_modules/
-.wrangler/
-.vercel/
+# Built binary
+/mtllm
+
+# Local config and secrets; config.example.yml is committed
+config.yml
 .env
 .env.*
+
 plans/
