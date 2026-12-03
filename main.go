@@ -1,5 +1,6 @@
 // Command mtllm is a minimal LLM proxy that speaks the OpenAI Chat
-// Completions and Anthropic Messages APIs and routes to configured providers.
+// Completions and Anthropic Messages APIs, passes OpenAI Embeddings through,
+// and routes to configured providers.
 package main
 
 import (

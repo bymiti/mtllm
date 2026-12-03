@@ -140,6 +140,7 @@ func TestServerAuth(t *testing.T) {
 	}{
 		{formatOpenAI, "/v1/chat/completions", `{"model":"oa/m","messages":[]}`},
 		{formatAnthropic, "/v1/messages", `{"model":"an/m","messages":[],"max_tokens":1}`},
+		{formatOpenAI, "/v1/embeddings", `{"model":"oa/m","input":"hi"}`},
 	}
 	cases := []struct {
 		name   string
@@ -489,6 +490,7 @@ func TestServerUpstreamRedirectNotFollowed(t *testing.T) {
 	}{
 		{formatAnthropic, "/v1/messages", `{"model":"an/m","messages":[],"max_tokens":1}`},
 		{formatOpenAI, "/v1/chat/completions", `{"model":"an/m","messages":[]}`},
+		{formatOpenAI, "/v1/embeddings", `{"model":"oa/m","input":"hi"}`},
 	} {
 		status, _, body := coreDo(t, client, px.URL+c.path, c.body, map[string]string{"X-Api-Key": coreClientKey})
 		if status != http.StatusBadGateway || !strings.Contains(string(body), "redirected") {
@@ -547,11 +549,7 @@ func TestServerTranslatedBrokenStreamEndsWithError(t *testing.T) {
 }
 
 func TestServerUnknownRouteLogged(t *testing.T) {
-	var buf strings.Builder
-	var mu sync.Mutex
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(lockedWriter{&mu, &buf}, nil)))
-	t.Cleanup(func() { slog.SetDefault(prev) })
+	logs := captureLogs(t)
 
 	h := newServer(coreConfig("http://127.0.0.1:1/v1"), &http.Client{})
 	for _, c := range []struct {
@@ -570,12 +568,25 @@ func TestServerUnknownRouteLogged(t *testing.T) {
 		if typ := coreErrorType(t, c.in, rec.Body.Bytes()); typ != "not_found_error" {
 			t.Errorf("%s %s: error type %q", c.method, c.path, typ)
 		}
-		mu.Lock()
-		logged := strings.Contains(buf.String(), "path="+c.path+" status=404")
-		mu.Unlock()
-		if !logged {
+		if !strings.Contains(logs(), "path="+c.path+" status=404") {
 			t.Errorf("%s %s: no log line", c.method, c.path)
 		}
+	}
+}
+
+// captureLogs routes slog's default logger into a buffer for the rest of the
+// test and returns a function that reads what has been logged so far.
+func captureLogs(t *testing.T) func() string {
+	t.Helper()
+	var buf strings.Builder
+	var mu sync.Mutex
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(lockedWriter{&mu, &buf}, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.String()
 	}
 }
 
@@ -602,5 +613,155 @@ func TestServerIsOpenAIItself(t *testing.T) {
 		if got := isOpenAIItself(in); got != want {
 			t.Errorf("isOpenAIItself(%q) = %v, want %v", in, got, want)
 		}
+	}
+}
+
+func TestServerEmbeddingsPassthrough(t *testing.T) {
+	const upResp = `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,-0.2]}],"model":"m","usage":{"prompt_tokens":1,"total_tokens":1}}`
+	url, client, seen := coreStart(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(upResp))
+	})
+	for _, c := range []struct{ name, model, upModel string }{
+		{"alias", "zeta", "m"},
+		{"provider/model", "oa/vendor/embed-1", "vendor/embed-1"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			status, header, body := coreDo(t, client, url+"/v1/embeddings",
+				`{"model":"`+c.model+`","input":["a","b"],"dimensions":256,"encoding_format":"float","user":"<u>"}`,
+				map[string]string{"Authorization": "Bearer " + coreClientKey})
+			if status != http.StatusOK || string(body) != upResp {
+				t.Fatalf("got %d %s", status, body)
+			}
+			if !strings.HasPrefix(header.Get("Content-Type"), "application/json") {
+				t.Errorf("content-type = %q", header.Get("Content-Type"))
+			}
+			path, h, upBody := seen.get()
+			if path != "/v1/embeddings" {
+				t.Errorf("upstream path = %q", path)
+			}
+			if h.Get("Authorization") != "Bearer oa-key" || h.Get("X-Api-Key") != "" {
+				t.Errorf("upstream auth: authorization %q, x-api-key %q", h.Get("Authorization"), h.Get("X-Api-Key"))
+			}
+			coreJSONEqual(t, upBody, []byte(`{"model":"`+c.upModel+`","input":["a","b"],"dimensions":256,"encoding_format":"float","user":"<u>"}`))
+			if !strings.Contains(string(upBody), `"<u>"`) {
+				t.Errorf("body was HTML-escaped: %s", upBody)
+			}
+		})
+	}
+}
+
+func TestServerEmbeddingsAnthropicProviderRejected(t *testing.T) {
+	url, client, seen := coreStart(t, coreOK)
+	for _, model := range []string{"alpha", "an/m"} {
+		status, _, body := coreDo(t, client, url+"/v1/embeddings", `{"model":"`+model+`","input":"hi"}`,
+			map[string]string{"X-Api-Key": coreClientKey})
+		if status != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, body %s", model, status, body)
+		}
+		if typ := coreErrorType(t, formatOpenAI, body); typ != "invalid_request_error" {
+			t.Errorf("%s: error type = %q", model, typ)
+		}
+		if !strings.Contains(string(body), "no embeddings API") {
+			t.Errorf("%s: body = %s", model, body)
+		}
+	}
+	if path, _, _ := seen.get(); path != "" {
+		t.Errorf("upstream was called at %q", path)
+	}
+}
+
+func TestServerEmbeddingsBadRequests(t *testing.T) {
+	url, client, seen := coreStart(t, coreOK)
+	for _, c := range []struct {
+		body   string
+		status int
+	}{
+		{`{"input":"hi"}`, http.StatusBadRequest},
+		{`not json`, http.StatusBadRequest},
+		{`{"model":"nope/m","input":"hi"}`, http.StatusNotFound},
+	} {
+		status, _, body := coreDo(t, client, url+"/v1/embeddings", c.body, map[string]string{"X-Api-Key": coreClientKey})
+		if status != c.status {
+			t.Errorf("%s: status = %d, want %d, body %s", c.body, status, c.status, body)
+		}
+		coreErrorType(t, formatOpenAI, body)
+	}
+	if path, _, _ := seen.get(); path != "" {
+		t.Errorf("upstream was called at %q", path)
+	}
+}
+
+func TestServerEmbeddingsUpstreamError(t *testing.T) {
+	const upBody = `{"error":{"message":"quota","type":"rate_limit_error"}}`
+	url, client, _ := coreStart(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(upBody))
+	})
+	status, header, body := coreDo(t, client, url+"/v1/embeddings", `{"model":"zeta","input":"hi"}`,
+		map[string]string{"X-Api-Key": coreClientKey})
+	if status != http.StatusTooManyRequests || string(body) != upBody {
+		t.Fatalf("got %d %s", status, body)
+	}
+	if header.Get("Retry-After") != "7" {
+		t.Errorf("Retry-After = %q", header.Get("Retry-After"))
+	}
+}
+
+// roundTripFunc lets a test answer upstream calls without a network.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestServerEmbeddingsGeminiPreset checks that the gemini preset, loaded
+// from a config file, sends embeddings to Google AI Studio's
+// OpenAI-compatible /embeddings endpoint with the Bearer key.
+func TestServerEmbeddingsGeminiPreset(t *testing.T) {
+	t.Setenv("MTLLM_TEST_GEMINI_KEY", "gem-key")
+	cfg := coreMustLoad(t, `
+client_keys: [k]
+providers:
+  gemini:
+    api_key: ${MTLLM_TEST_GEMINI_KEY}
+models:
+  embedding: gemini/gemini-embedding-001
+`)
+	var gotURL, gotAuth string
+	var gotBody []byte
+	upClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotURL, gotAuth = r.URL.String(), r.Header.Get("Authorization")
+		gotBody, _ = io.ReadAll(r.Body)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"object":"list","data":[]}`)),
+		}, nil
+	})}
+	captured := captureLogs(t)
+
+	h := newServer(cfg, upClient)
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"embedding","input":"hi"}`))
+	req.Header.Set("Authorization", "Bearer k")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != `{"object":"list","data":[]}` {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+	if want := "https://generativelanguage.googleapis.com/v1beta/openai/embeddings"; gotURL != want {
+		t.Errorf("upstream url = %q, want %q", gotURL, want)
+	}
+	if gotAuth != "Bearer gem-key" {
+		t.Error("upstream Authorization is not the provider's Bearer key")
+	}
+	coreJSONEqual(t, gotBody, []byte(`{"model":"gemini-embedding-001","input":"hi"}`))
+	logs := captured()
+	if n := strings.Count(logs, "path=/v1/embeddings status=200"); n != 1 ||
+		!strings.Contains(logs, "model=embedding provider=gemini upstream_model=gemini-embedding-001") {
+		t.Errorf("want one log line for the request, got %d:\n%s", n, logs)
+	}
+	if strings.Contains(logs, "gem-key") {
+		t.Error("provider key was logged")
 	}
 }

@@ -46,7 +46,7 @@ A provider has three fields:
 | Field | Description |
 | --- | --- |
 | `type` | `openai` (Chat Completions) or `anthropic` (Messages). |
-| `base_url` | API root including the version path, such as `https://api.openai.com/v1`. mtllm appends `/chat/completions` or `/messages`. |
+| `base_url` | API root including the version path, such as `https://api.openai.com/v1`. mtllm appends `/chat/completions`, `/messages` or `/embeddings`. |
 | `api_key` | Sent as `Authorization: Bearer` (openai) or `x-api-key` (anthropic). Optional, for local servers. |
 
 mtllm does not follow redirects from a provider, so the key never goes to
@@ -91,6 +91,7 @@ resolves to nothing gets a 404.
 models:
   claude-sonnet-4-5: openrouter/anthropic/claude-sonnet-4.5
   fast: gemini/gemini-2.5-flash
+  embedding: gemini/gemini-embedding-001
 ```
 
 Translated responses report the model name the client sent; passthrough
@@ -103,8 +104,15 @@ responses are copied as is and carry the upstream id (see
 | --- | --- |
 | `POST /v1/chat/completions` | OpenAI Chat Completions, to any provider. |
 | `POST /v1/messages` | Anthropic Messages, to any provider. |
+| `POST /v1/embeddings` | OpenAI Embeddings, to `openai`-type providers only. |
 | `GET /v1/models` | The aliases as an OpenAI-style `list`, sorted. |
 | `GET /health` | `{"status":"ok"}`, no auth. |
+
+`POST /v1/embeddings` resolves `model` the same way and sends the body to
+`<base_url>/embeddings` with only `model` rewritten; the response is copied as
+is. The `gemini` preset serves it through Google AI Studio's
+OpenAI-compatible API. An alias or `provider/model` that resolves to an
+`anthropic`-type provider gets a 400, since Anthropic has no embeddings API.
 
 Any other route or method gets a 404. Request bodies are capped at 32 MiB.
 Each request, unknown routes included, writes one `log/slog` text line to stdout with method, path, status, duration, model, provider, upstream

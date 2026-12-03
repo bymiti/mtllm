@@ -28,3 +28,5 @@ models:
   claude-sonnet-4-5: openrouter/anthropic/claude-sonnet-4.5
   claude-haiku-4-5: groq/llama-3.3-70b-versatile
   fast: gemini/gemini-2.5-flash
+  # For POST /v1/embeddings; embeddings need an openai-type provider.
+  embedding: gemini/gemini-embedding-001

@@ -36,8 +36,9 @@ func newServer(cfg *config, client *http.Client) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /v1/models", s.handleModels)
-	mux.HandleFunc("POST /v1/chat/completions", s.handleProxy(formatOpenAI))
-	mux.HandleFunc("POST /v1/messages", s.handleProxy(formatAnthropic))
+	mux.HandleFunc("POST /v1/chat/completions", s.handleProxy(formatOpenAI, false))
+	mux.HandleFunc("POST /v1/messages", s.handleProxy(formatAnthropic, false))
+	mux.HandleFunc("POST /v1/embeddings", s.handleProxy(formatOpenAI, true))
 	mux.HandleFunc("/", s.handleNotFound)
 	return mux
 }
@@ -148,7 +149,9 @@ func (s *server) authorized(r *http.Request) bool {
 
 // handleProxy serves one inbound API format and forwards to the provider
 // the request's model resolves to, translating when the formats differ.
-func (s *server) handleProxy(in apiFormat) http.HandlerFunc {
+// With embeddings set it serves OpenAI embeddings, which only openai-type
+// providers have, so the body always passes through.
+func (s *server) handleProxy(in apiFormat, embeddings bool) http.HandlerFunc {
 	errBody := openAIError
 	if in == formatAnthropic {
 		errBody = anthropicError
@@ -203,6 +206,10 @@ func (s *server) handleProxy(in apiFormat) http.HandlerFunc {
 			return
 		}
 		l.provider, l.upstreamModel = name, upstreamModel
+		if embeddings && p.Type != formatOpenAI {
+			fail(http.StatusBadRequest, fmt.Sprintf("provider %q is type %s, which has no embeddings API", name, p.Type))
+			return
+		}
 
 		same := in == p.Type
 		var upBody []byte
@@ -221,7 +228,14 @@ func (s *server) handleProxy(in apiFormat) http.HandlerFunc {
 			return
 		}
 
-		req, err := s.upstreamRequest(r, p, upBody, same)
+		path := "/chat/completions"
+		switch {
+		case embeddings:
+			path = "/embeddings"
+		case p.Type == formatAnthropic:
+			path = "/messages"
+		}
+		req, err := s.upstreamRequest(r, p, path, upBody, same)
 		if err != nil {
 			l.err = err
 			fail(http.StatusInternalServerError, "cannot build upstream request")
@@ -313,15 +327,11 @@ func isOpenAIItself(baseURL string) bool {
 	return err == nil && strings.EqualFold(u.Hostname(), "api.openai.com")
 }
 
-// upstreamRequest builds the provider request with headers made from
-// scratch. Client anthropic-* headers are copied only on Anthropic
-// passthrough; the client's own auth headers are never forwarded.
-func (s *server) upstreamRequest(r *http.Request, p *provider, body []byte, passthrough bool) (*http.Request, error) {
-	url := p.BaseURL + "/chat/completions"
-	if p.Type == formatAnthropic {
-		url = p.BaseURL + "/messages"
-	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, url, bytes.NewReader(body))
+// upstreamRequest builds the provider request to base_url plus path, with
+// headers made from scratch. Client anthropic-* headers are copied only on
+// Anthropic passthrough; the client's own auth headers are never forwarded.
+func (s *server) upstreamRequest(r *http.Request, p *provider, path string, body []byte, passthrough bool) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, p.BaseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

@@ -14,6 +14,9 @@
   another are not affected.
 - **Usage in Anthropic streams arrives at the end.** Translated streams send
   zero usage in `message_start` and the real counts in `message_delta`.
+- **Embeddings are passthrough only.** There is no translation and no
+  Anthropic-format embeddings route; see
+  [configuration.md](configuration.md#routes).
 - **Only the aliases are listed.** `GET /v1/models` lists `models` aliases, not
   every model a provider offers; `provider/model` names work without being
   listed.

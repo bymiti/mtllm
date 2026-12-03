@@ -732,6 +732,8 @@ func TestE2EAuthRejected(t *testing.T) {
 		{"messages no key", http.MethodPost, "/v1/messages", formatAnthropic, nil},
 		{"messages wrong x-api-key", http.MethodPost, "/v1/messages", formatAnthropic, map[string]string{"X-Api-Key": "nope"}},
 		{"messages provider key", http.MethodPost, "/v1/messages", formatAnthropic, map[string]string{"X-Api-Key": e2eANKey}},
+		{"embeddings no key", http.MethodPost, "/v1/embeddings", formatOpenAI, nil},
+		{"embeddings wrong bearer", http.MethodPost, "/v1/embeddings", formatOpenAI, map[string]string{"Authorization": "Bearer nope"}},
 		{"models no key", http.MethodGet, "/v1/models", formatOpenAI, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {

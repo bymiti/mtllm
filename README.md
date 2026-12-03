@@ -6,11 +6,12 @@ sounds like "empty".
 mtllm is a tiny LLM proxy in Go, a much lighter take on LiteLLM. It serves
 both the OpenAI Chat Completions API (`/v1/chat/completions`) and the
 Anthropic Messages API (`/v1/messages`), and routes each request to an
-OpenAI-compatible or Anthropic provider named in one `config.yml`. When the
-client's format and the provider's differ, it translates requests, responses
-and streams, tool use included; when they match, it passes the body through
-with only the model rewritten. It is one static binary with no database, UI,
-retries or fallbacks.
+OpenAI-compatible or Anthropic provider named in one `config.yml`. It also
+passes OpenAI Embeddings (`/v1/embeddings`) through to OpenAI-compatible
+providers. When the client's format and the provider's differ, it translates
+requests, responses and streams, tool use included; when they match, it passes
+the body through with only the model rewritten. It is one static binary with
+no database, UI, retries or fallbacks.
 
 ## Quick start
 
