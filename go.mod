@@ -1,4 +1,4 @@
-module github.com/tiennm99dev/mtllm
+module github.com/bymiti/mtllm
 
 go 1.27
 
