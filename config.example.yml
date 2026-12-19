@@ -26,7 +26,7 @@ providers:
 
 # Aliases: the name a client sends -> provider/model.
 models:
-  sonnet: openrouter/anthropic/claude-sonnet-4.5
+  sonnet: openrouter/anthropic/claude-sonnet-5.5
   glm: zai-coding/glm-5.4
   fast: gemini/gemini-2.5-flash
   # For POST /v1/embeddings; embeddings need an openai-type provider.

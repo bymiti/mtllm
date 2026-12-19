@@ -27,7 +27,7 @@ providers:
     api_key: ${OPENROUTER_API_KEY}
 
 models:
-  sonnet: openrouter/anthropic/claude-sonnet-4.5
+  sonnet: openrouter/anthropic/claude-sonnet-5.5
 ```
 
 Run it with Docker:

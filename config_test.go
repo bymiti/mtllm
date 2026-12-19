@@ -230,13 +230,13 @@ providers:
   openrouter:
   zai:
 models:
-  sonnet: openrouter/anthropic/claude-sonnet-4.5
+  sonnet: openrouter/anthropic/claude-sonnet-5.5
 `)
 	tests := []struct {
 		model, name, upstream string
 		ok                    bool
 	}{
-		{"sonnet", "openrouter", "anthropic/claude-sonnet-4.5", true},
+		{"sonnet", "openrouter", "anthropic/claude-sonnet-5.5", true},
 		{"zai/glm-4.6", "zai", "glm-4.6", true},
 		{"openrouter/meta/llama/x", "openrouter", "meta/llama/x", true},
 		{"nope/model", "", "", false},

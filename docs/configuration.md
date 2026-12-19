@@ -91,7 +91,7 @@ providers:
 A request's `model` is either:
 
 - `<provider>/<model>`: split at the first `/`, so
-  `openrouter/anthropic/claude-sonnet-4.5` sends `anthropic/claude-sonnet-4.5`
+  `openrouter/anthropic/claude-sonnet-5.5` sends `anthropic/claude-sonnet-5.5`
   to `openrouter`;
 - an alias from `models`, which maps to a `<provider>/<model>` target.
 
@@ -101,7 +101,7 @@ resolves to nothing gets a 404.
 
 ```yaml
 models:
-  claude-sonnet-4-5: openrouter/anthropic/claude-sonnet-4.5
+  claude-sonnet-5-5: openrouter/anthropic/claude-sonnet-5.5
   fast: gemini/gemini-2.5-flash
   embedding: gemini/gemini-embedding-001
 ```
